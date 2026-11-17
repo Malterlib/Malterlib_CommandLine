@@ -151,6 +151,7 @@ namespace NMib::NCommandLine
 			bool m_bAlwaysVerbose = false;
 			bool m_bGreedyDefaultCommand = false;
 			bool m_bGreedyDefaultCommandParameters = false;
+			bool m_bRawParameters = false; // After command selection, treat all arguments, including --, as positional parameters.
 			bool m_bShowOptionsInCommandEntry = false;
 			bool m_bShowParametersStart = true;
 		};

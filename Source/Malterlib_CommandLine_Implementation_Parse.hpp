@@ -88,9 +88,12 @@ namespace NMib::NCommandLine
 
 		TCVector<CStr> Params;
 
+		// The override scan precedes command-name parsing. Skip it only when a greedy default takes every argument as a raw parameter.
+		bool bRawParameters = pCurrentCommand && pCurrentCommand->m_bRawParameters && pCurrentCommand->m_bGreedyDefaultCommand;
+
 		for (auto iParameter = _Params.f_GetIterator(); iParameter; ++iParameter)
 		{
-			if (*iParameter == "--malterlib-command-BA49ADC8-6CAA-4E8C-BA13-3A9273859D89")
+			if (!bRawParameters && *iParameter == "--malterlib-command-BA49ADC8-6CAA-4E8C-BA13-3A9273859D89")
 			{
 				++iParameter;
 				if (!iParameter)
@@ -138,7 +141,9 @@ namespace NMib::NCommandLine
 				continue;
 			}
 
-			if (Parameter == "--")
+			if (pFoundCommand && pFoundCommand->m_bRawParameters)
+				bParametersOnly = true;
+			else if (Parameter == "--")
 			{
 				bParametersOnly = true;
 				continue;
