@@ -158,6 +158,12 @@ namespace NMib::NCommandLine
 					CStrPtr Intermediate(pStart, pParse - pStart);
 
 					char Final = *pParse;
+					if (!Final)
+					{
+						// Output can be cut off here. The final flush must skip the incomplete sequence.
+						pRunStart = pParse;
+						break;
+					}
 					++pParse;
 
 					switch (Final)

@@ -18,6 +18,27 @@ namespace NMib::NCommandLine
 
 	void CAnsiEncoding_Tests::f_DoTests()
 	{
+		DMibTestSuite("StripEncoding")
+		{
+			DMibExpect
+				(
+					CAnsiEncodingParse::fs_StripEncoding("Timed out waiting for user\x1B[38;5;231m/\x1B[38;5;212mgroup change\x1B[0m")
+					, ==
+					, CStr("Timed out waiting for user/group change")
+				)
+			;
+			DMibExpect(CAnsiEncodingParse::fs_StripEncoding("Text\x1B"), ==, CStr("Text"));
+
+			// The bytes after the NUL make an overread visible in the stripped text.
+			static constexpr ch8 c_CutOff[] = "Text\x1B[38;5;\0After";
+
+			DMibExpect(CAnsiEncodingParse::fs_StripEncoding(CStr(CAllowNUL(), c_CutOff, sizeof(c_CutOff) - 1)), ==, CStr("Text"));
+
+			static constexpr ch8 c_CutOffAfterBracket[] = "Text\x1B[\0After";
+
+			DMibExpect(CAnsiEncodingParse::fs_StripEncoding(CStr(CAllowNUL(), c_CutOffAfterBracket, sizeof(c_CutOffAfterBracket) - 1)), ==, CStr("Text"));
+		};
+
 		DMibTestSuite("LineBreakParsed")
 		{
 			CAnsiEncodingParse::CParsedText Parsed;
