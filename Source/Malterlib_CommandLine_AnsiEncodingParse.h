@@ -128,8 +128,8 @@ namespace NMib::NCommandLine
 		static void fs_Parse
 			(
 				NStr::CStr const &_In
-				, NFunction::TCFunction<bool (NStr::CStrPtr const &_String)> const &_fOnString
-				, NFunction::TCFunction<void (CPropertyChange const &_Property)> const &_fOnPropertyChange
+				, DMibRunsGivenFunctionInPlace NFunction::TCFunction<bool (NStr::CStrPtr const &_String)> const &_fOnString
+				, DMibRunsGivenFunctionInPlace NFunction::TCFunction<void (CPropertyChange const &_Property)> const &_fOnPropertyChange
 				, CParseState *_pParseState = nullptr
 			)
 		;

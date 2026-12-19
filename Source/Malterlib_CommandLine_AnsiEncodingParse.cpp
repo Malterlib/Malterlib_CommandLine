@@ -33,8 +33,8 @@ namespace NMib::NCommandLine
 	void CAnsiEncodingParse::fs_Parse
 		(
 			CStr const &_In
-			, TCFunction<bool (CStrPtr const &_String)> const &_fOnString
-			, TCFunction<void (CPropertyChange const &_Property)> const &_fPropertyChange
+			, DMibRunsGivenFunctionInPlace TCFunction<bool (CStrPtr const &_String)> const &_fOnString
+			, DMibRunsGivenFunctionInPlace TCFunction<void (CPropertyChange const &_Property)> const &_fPropertyChange
 			, CParseState *_pParseState
 		)
 	{
