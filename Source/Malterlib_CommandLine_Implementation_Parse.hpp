@@ -76,7 +76,7 @@ namespace NMib::NCommandLine
 			}
 		;
 
-		auto fFoundCommand = [&](typename CInternal::CCommand const *_pCommand, CStr const &_CommandName)
+		auto fFoundCommand = [&](DMibKeepsArgument typename CInternal::CCommand const *_pCommand, CStr const &_CommandName)
 			{
 				pCurrentCommand = pFoundCommand = _pCommand;
 				FoundCommandName = _CommandName;
