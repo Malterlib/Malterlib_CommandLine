@@ -16,6 +16,14 @@ namespace NMib::NCommandLine
 {
 	using namespace NStr;
 
+	namespace
+	{
+		int32 fg_TextRun(CTerminalSurface &_Surface, CTerminalPoint _Position, CStr const &_Text, CSetChixelProperties const &_Properties, CTerminalArea const &_ClipArea = {})
+		{
+			return _Surface.f_TextRun(_Position, CStrPtr(_Text.f_GetStr(), _Text.f_GetLen()), _Properties, _ClipArea);
+		}
+	}
+
 	struct CTerminal_Tests : public NMib::NTest::CTest
 	{
 		void f_DoTests();
@@ -135,6 +143,53 @@ namespace NMib::NCommandLine
 			Changed.f_Clear();
 			DMibExpect(Changed.f_GetChixel({1, 0}).m_bHasOverflow == false, ==, true);
 			DMibExpect(Changed.f_GetOverflow({1, 0}) != nullptr, ==, false);
+		};
+
+		DMibTestSuite("BlitMergeDecoratedSpace")
+		{
+			CAnsiEncoding AnsiEncoding(EAnsiEncodingFlag_Color | EAnsiEncodingFlag_BoxDrawing | EAnsiEncodingFlag_Color24Bit);
+
+			CTerminalSurface Destination(AnsiEncoding, {5, 1});
+			fg_TextRun(Destination, {0, 0}, "abcde", {});
+
+			CTerminalSurfaceClearProperties Transparent;
+			Transparent.m_ClearProperties.m_ForegroundColor = CTerminalColor::fs_FromRGBA(0, 0, 0, 0);
+			Transparent.m_ClearProperties.m_BackgroundColor = CTerminalColor::fs_FromRGBA(0, 0, 0, 0);
+			Transparent.m_ClearProperties.m_UnderlineColor = CTerminalColor::fs_FromRGBA(0, 0, 0, 0);
+
+			CTerminalSurface Source(AnsiEncoding, {5, 1}, Transparent);
+
+			CSetChixelProperties Underlined;
+			Underlined.f_Underline(CAnsiEncoding::EUnderline::mc_Solid);
+			fg_TextRun(Source, {1, 0}, " ", Underlined);
+
+			CSetChixelProperties Strikeout;
+			Strikeout.f_Strikeout(true);
+			fg_TextRun(Source, {2, 0}, " ", Strikeout);
+
+			fg_TextRun(Source, {3, 0}, " \u0301", {});
+
+			Destination.f_BlitMerge(Source);
+
+			DMibExpect(Destination.f_GetChixel({0, 0}).f_GetCharacter(), ==, ch32('a'));
+			DMibExpect(Destination.f_GetChixel({4, 0}).f_GetCharacter(), ==, ch32('e'));
+
+			auto &UnderlinedChixel = Destination.f_GetChixel({1, 0});
+
+			DMibExpect(UnderlinedChixel.f_GetCharacter(), ==, ch32(' '));
+			DMibExpect(UnderlinedChixel.f_Underline(), ==, CAnsiEncoding::EUnderline::mc_Solid);
+
+			auto &StrikeoutChixel = Destination.f_GetChixel({2, 0});
+
+			DMibExpect(StrikeoutChixel.f_GetCharacter(), ==, ch32(' '));
+			DMibExpect(StrikeoutChixel.f_Strikeout(), ==, true);
+
+			DMibExpect(Destination.f_GetChixel({3, 0}).f_GetCharacter(), ==, ch32(' '));
+
+			NStr::CStr const *pOverflow = Destination.f_GetOverflow({3, 0});
+
+			DMibAssertTrue(pOverflow != nullptr);
+			DMibExpect(*pOverflow, ==, CStr("\u0301"));
 		};
 	}
 

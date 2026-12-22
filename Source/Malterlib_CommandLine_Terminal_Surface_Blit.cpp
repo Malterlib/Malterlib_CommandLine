@@ -122,9 +122,19 @@ namespace NMib::NCommandLine
 				auto &Chixel = pBuffer[CoordY * SurfaceWidth + CoordX];
 				auto &SourceChixel = pSourceBuffer[(CoordY + SourceOffset.m_CoordY) * SourceSurfaceWidth + (CoordX + SourceOffset.m_CoordX)];
 
-				bool bSourceHasGlyph = SourceChixel.f_GetCharacter() != ch32(' ') || SourceChixel.m_ForegroundColor.f_Alpha() != 0 || SourceChixel.m_BackgroundColor.f_Alpha() != 0;
+				// Even with both colors transparent, a space can display a decoration or a combining mark stored in the overflow string.
+				bool bSourceIsVisible
+					= SourceChixel.f_GetCharacter() != ch32(' ')
+					|| SourceChixel.m_ForegroundColor.f_Alpha() != 0
+					|| SourceChixel.m_BackgroundColor.f_Alpha() != 0
+					|| SourceChixel.f_Underline() != CAnsiEncoding::EUnderline::mc_None
+					|| SourceChixel.f_Strikeout()
+#if DCommandLineSupportOverflow
+					|| SourceChixel.m_bHasOverflow
+#endif
+				;
 
-				if (!bSourceHasGlyph)
+				if (!bSourceIsVisible)
 				{
 					if (SourceChixel.m_UnderlineColor.f_Alpha() != 0)
 						Chixel.m_UnderlineColor = SourceChixel.m_UnderlineColor;
