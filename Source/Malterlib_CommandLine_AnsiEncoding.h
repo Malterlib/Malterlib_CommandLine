@@ -157,6 +157,7 @@ namespace NMib::NCommandLine
 		NStr::CFStr24 f_ShowCursor(bool _bShow) const;
 		NStr::CFStr24 f_EnableAlternativeScreenBuffer(bool _bEnable) const;
 		NStr::CFStr24 f_EnableMouseReporting(bool _bEnable) const;
+		NStr::CFStr24 f_EnableBracketedPaste(bool _bEnable) const;
 		NStr::CFStr24 f_PushComprehensiveKeyHandling(EComprehensiveKeyFlags _KeyHandlingFlags) const;
 		NStr::CStr const &f_PopComprehensiveKeyHandling() const;
 		NStr::CStr const &f_QueryComprehensiveKeyHandling() const;

@@ -12,6 +12,31 @@ namespace NMib::NCommandLine
 
 	namespace
 	{
+		// Return no value for an empty field, a field containing nondigits or a value above 999999999.
+		NStorage::TCOptional<int32> fg_ParseDecimalField(CStrPtr const &_Field)
+		{
+			constexpr int32 c_MaxValue = 999'999'999;
+
+			umint nDigits = _Field.f_GetLen();
+			if (!nDigits)
+				return {};
+
+			int32 Value = 0;
+			for (umint iDigit = 0; iDigit < nDigits; ++iDigit)
+			{
+				ch8 Digit = _Field.f_GetStr()[iDigit];
+				if (!fg_CharIsNumber(Digit))
+					return {};
+
+				if (Value > c_MaxValue / 10)
+					return {};
+
+				Value = Value * 10 + (Digit - '0');
+			}
+
+			return Value;
+		}
+
 		EKeyModifier fg_DecodeModifiers(int32 _Param)
 		{
 			if (_Param < 1)
@@ -64,6 +89,75 @@ namespace NMib::NCommandLine
 			case 'S': return ch32(EKey::mc_F4);
 			default: return 0;
 			}
+		}
+
+		// Map application keypad SS3 sequences to the keys the keypad produces in numeric mode.
+		ch32 fg_KeypadKeyCode(char _Final)
+		{
+			switch (_Final)
+			{
+			case ' ': return ch32(EKey::mc_Space);
+			case 'M': return ch32(EKey::mc_Enter);
+			case 'I': return ch32(EKey::mc_Tab);
+			case 'X': return ch32('=');
+			case 'j': return ch32('*');
+			case 'k': return ch32('+');
+			case 'l': return ch32(',');
+			case 'm': return ch32('-');
+			case 'n': return ch32('.');
+			case 'o': return ch32('/');
+			default:
+				if (_Final >= 'p' && _Final <= 'y')
+					return ch32('0' + (_Final - 'p'));
+
+				return 0;
+			}
+		}
+
+		// rxvt uses 7 and 8 for Home and End. Accepting the alternate codes 1 and 4 would misread
+		// mode queries such as CSI 4 $ p as keystrokes.
+		ch32 fg_RxvtTildeKeyCode(CStrPtr const &_Params)
+		{
+			NStorage::TCOptional<int32> Number = fg_ParseDecimalField(_Params);
+
+			if (!Number || *Number == 1 || *Number == 4)
+				return 0;
+
+			return fg_TildeKeyCode(*Number);
+		}
+
+		enum class ESS3Final : uint8
+		{
+			mc_NotSS3      // Reparse as Alt+O followed by ordinary input.
+			, mc_NoKey     // Consume the sequence without emitting an event.
+			, mc_Key
+			, mc_Printable // A keypad key that can supply text.
+		};
+
+		struct CSS3Key
+		{
+			ESS3Final m_Final = ESS3Final::mc_NotSS3;
+			ch32 m_ScanCode = 0;
+			EKeyModifier m_Modifiers = EKeyModifier::mc_None; // Modifiers encoded in the final byte, in addition to the numeric parameter.
+		};
+
+		CSS3Key fg_DecodeSS3Final(ch8 _Final)
+		{
+			// Lowercase SS3 finals a through d encode Ctrl+arrow in rxvt.
+			if (_Final >= 'a' && _Final <= 'd')
+				return {ESS3Final::mc_Key, fg_LetterKeyCode(ch8(_Final - 'a' + 'A')), EKeyModifier::mc_Ctrl};
+
+			// Keypad 5 with Num Lock off sends KP_Begin, which has no EKey equivalent.
+			if (_Final == 'E')
+				return {ESS3Final::mc_NoKey};
+
+			if (ch32 ScanCode = fg_LetterKeyCode(_Final))
+				return {ESS3Final::mc_Key, ScanCode};
+
+			if (ch32 ScanCode = fg_KeypadKeyCode(_Final))
+				return {ScanCode >= 0x20 && ScanCode < 0x7F ? ESS3Final::mc_Printable : ESS3Final::mc_Key, ScanCode};
+
+			return {};
 		}
 
 		// Splits _Param into separator delimited views of the input bytes (empty pieces are kept,
@@ -320,10 +414,10 @@ namespace NMib::NCommandLine
 					&& Event.m_ScanCode >= 0x20
 					&& Event.m_ScanCode != ch32(EKey::mc_Backspace)
 					&& (Event.m_ScanCode < 57344 || Event.m_ScanCode > 63743) // Kitty functional key range
-					&& !fg_IsSet(Event.m_Modifiers, (EKeyModifier::mc_Ctrl | EKeyModifier::mc_Super | EKeyModifier::mc_Hyper | EKeyModifier::mc_Meta))
+					&& !fg_IsSet(Event.m_Modifiers, (EKeyModifier::mc_Ctrl | EKeyModifier::mc_Alt | EKeyModifier::mc_Super | EKeyModifier::mc_Hyper | EKeyModifier::mc_Meta))
 				)
 				{
-					// Without associated text, synthesize text only for presses/repeats without control-like modifiers.
+					// Infer no text for Alt shortcuts. Composed characters such as those entered with Option arrive with explicit text.
 					// Prefer the reported shifted codepoint for shifted strokes.
 					ch32 TextCode = Event.m_ScanCode;
 					if (fg_IsSet(Event.m_Modifiers, EKeyModifier::mc_Shift))
@@ -345,6 +439,13 @@ namespace NMib::NCommandLine
 
 		case '~':
 			{
+				if (_Params == CStrPtr("200", 3) && mp_Options.m_fOnPaste)
+				{
+					mp_bInPaste = true;
+
+					break;
+				}
+
 				ch32 ScanCode = fg_TildeKeyCode(fGetParam(0, 0));
 				if (!ScanCode)
 					break;
@@ -354,6 +455,47 @@ namespace NMib::NCommandLine
 				Event.m_Modifiers = fg_DecodeModifiers(fGetParam(1, 1));
 
 				fDecodeEventType(Event);
+
+				fp_EmitKey(fg_Move(Event));
+
+				break;
+			}
+
+		case '$':
+		case '^':
+		case '@':
+			{
+				// rxvt replaces the trailing '~' with '$', '^' or '@' to encode Shift, Ctrl or both.
+				ch32 ScanCode = fg_RxvtTildeKeyCode(_Params);
+				if (!ScanCode)
+					break;
+
+				CKeyEvent Event;
+				Event.m_ScanCode = ScanCode;
+				if (_Final == '$')
+					Event.m_Modifiers = EKeyModifier::mc_Shift;
+				else if (_Final == '^')
+					Event.m_Modifiers = EKeyModifier::mc_Ctrl;
+				else
+					Event.m_Modifiers = EKeyModifier::mc_Ctrl | EKeyModifier::mc_Shift;
+
+				fp_EmitKey(fg_Move(Event));
+
+				break;
+			}
+
+		case 'a':
+		case 'b':
+		case 'c':
+		case 'd':
+			{
+				// rxvt Shift+arrow sequences have no parameters. A device attributes reply can also end in 'c'.
+				if (!_Params.f_IsEmpty())
+					break;
+
+				CKeyEvent Event;
+				Event.m_ScanCode = fg_LetterKeyCode(char(_Final - 'a' + 'A'));
+				Event.m_Modifiers = EKeyModifier::mc_Shift;
 
 				fp_EmitKey(fg_Move(Event));
 
@@ -396,19 +538,39 @@ namespace NMib::NCommandLine
 		}
 	}
 
-	bool CAnsiEncodingParseInput::fp_ParseCsi(ch8 const * &_pParse, ch8 const *_pEnd)
+	// Legacy Alt shortcuts carry no text for the caller to insert.
+	void CAnsiEncodingParseInput::fp_EmitLegacyAlt(ch32 _Character)
 	{
-		// _pParse points after "ESC ["; returns false if the sequence is incomplete
-		ch8 const *pParse = _pParse;
+		CKeyEvent Event;
+		Event.m_ScanCode = _Character;
+		Event.m_Modifiers = EKeyModifier::mc_Alt;
+
+		fp_EmitKey(fg_Move(Event));
+	}
+
+	// Start just after ESC [. Advance o_pParse only on completion. On incomplete input the caller buffers
+	// the sequence. On interruption it can reinterpret ESC [ as Alt+[ and parse the remaining bytes again.
+	auto CAnsiEncodingParseInput::fp_ParseCsi(ch8 const * &o_pParse, ch8 const *_pEnd) -> ESequenceParse
+	{
+		ch8 const *pParse = o_pParse;
+
+		auto fIsFinal = [](ch8 _Char)
+			{
+				return _Char >= 0x40 && _Char <= 0x7E;
+			}
+		;
 
 		// The Linux console emits F1 to F5 as ESC [ [ A to ESC [ [ E
 		if (pParse < _pEnd && *pParse == '[')
 		{
 			++pParse;
 			if (pParse >= _pEnd)
-				return false;
+				return ESequenceParse::mc_Incomplete;
 
 			ch8 Letter = *pParse;
+			if (!fIsFinal(Letter))
+				return ESequenceParse::mc_Interrupted;
+
 			++pParse;
 
 			if (Letter >= 'A' && Letter <= 'E')
@@ -418,9 +580,9 @@ namespace NMib::NCommandLine
 				fp_EmitKey(fg_Move(Event));
 			}
 
-			_pParse = pParse;
+			o_pParse = pParse;
 
-			return true;
+			return ESequenceParse::mc_Complete;
 		}
 
 		ch8 const *pParamsStart = pParse;
@@ -428,23 +590,98 @@ namespace NMib::NCommandLine
 			++pParse;
 		CStrPtr ParamsStr(pParamsStart, pParse - pParamsStart);
 
+		// In rxvt, '$' ends a shifted key sequence. Elsewhere it can be an intermediate byte.
+		if (pParse < _pEnd && *pParse == '$' && fg_RxvtTildeKeyCode(ParamsStr))
+		{
+			++pParse;
+
+			fp_DispatchCsi(ParamsStr, '$');
+
+			o_pParse = pParse;
+
+			return ESequenceParse::mc_Complete;
+		}
+
+		ch8 const *pIntermediatesStart = pParse;
 		while (pParse < _pEnd && *pParse >= 0x20 && *pParse <= 0x2F)
 			++pParse;
 
+		bool bHasIntermediates = pParse != pIntermediatesStart;
+
 		if (pParse >= _pEnd)
-			return false;
+			return ESequenceParse::mc_Incomplete;
 
 		char Final = *pParse;
+		if (!fIsFinal(Final))
+			return ESequenceParse::mc_Interrupted;
+
 		++pParse;
 
-		fp_DispatchCsi(ParamsStr, Final);
+		if (bHasIntermediates)
+			DMibLog(Debug, "Ignoring CSI with intermediate bytes (parameters '{}', final '{}')", ParamsStr, fg_CharToString(Final));
+		else
+			fp_DispatchCsi(ParamsStr, Final);
 
-		_pParse = pParse;
+		o_pParse = pParse;
+
+		return ESequenceParse::mc_Complete;
+	}
+
+	void CAnsiEncodingParseInput::fp_EndPaste()
+	{
+		mp_bInPaste = false;
+
+		CStr Text = fg_Move(mp_PasteText);
+		mp_PasteText.f_Clear();
+		mp_Options.m_fOnPaste(fg_Move(Text));
+	}
+
+	// f_AddStr skips an entire chunk if its first byte is NUL, even with an explicit length.
+	// For a partial end marker, return false and leave o_pParse at its first byte for the next read.
+	bool CAnsiEncodingParseInput::fp_ParsePaste(ch8 const * &o_pParse, ch8 const *_pEnd)
+	{
+		constexpr ch8 c_EndMarker[] = "\x1B[201~";
+		constexpr umint c_EndMarkerLen = sizeof(c_EndMarker) - 1;
+
+		for (ch8 const *pSearch = o_pParse; pSearch < _pEnd; ++pSearch)
+		{
+			if (*pSearch != '\x1B')
+				continue;
+
+			umint nCompare = fg_Min(umint(_pEnd - pSearch), c_EndMarkerLen);
+			if (CStrPtr(pSearch, nCompare) != CStrPtr(c_EndMarker, nCompare))
+				continue;
+
+			mp_PasteText.f_AddStr(o_pParse, pSearch - o_pParse);
+			o_pParse = pSearch;
+
+			if (nCompare < c_EndMarkerLen)
+				return false;
+
+			o_pParse += c_EndMarkerLen;
+			fp_EndPaste();
+
+			return true;
+		}
+
+		mp_PasteText.f_AddStr(o_pParse, _pEnd - o_pParse);
+		o_pParse = _pEnd;
 
 		return true;
 	}
 
+	// Callbacks run synchronously during parsing and must neither throw nor reenter the parser.
+	// Only nonempty input restarts the timeout measured by f_Flush.
 	void CAnsiEncodingParseInput::f_AddInput(CStr const &_Input)
+	{
+		if (!_Input.f_GetLen())
+			return;
+
+		mp_nQuietFlushes = 0;
+		fp_Parse(_Input);
+	}
+
+	void CAnsiEncodingParseInput::fp_Parse(CStr const &_Input)
 	{
 		mp_InputBuffer += _Input;
 
@@ -455,6 +692,20 @@ namespace NMib::NCommandLine
 
 		while (pParse < pEnd)
 		{
+			if (mp_bInPaste)
+			{
+				if (!fp_ParsePaste(pParse, pEnd))
+				{
+					mp_InputBuffer = mp_InputBuffer.f_Extract(pParse - pStartParse);
+
+					return;
+				}
+
+				pFinishedParse = pParse;
+
+				continue;
+			}
+
 			ch8 Char = *pParse;
 
 			if (Char == '\x1B')
@@ -475,12 +726,22 @@ namespace NMib::NCommandLine
 				case '[': // CSI
 					{
 						++pSequence;
-						if (!fp_ParseCsi(pSequence, pEnd))
+
+						auto Result = fp_ParseCsi(pSequence, pEnd);
+						if (Result == ESequenceParse::mc_Incomplete)
 						{
 							// Incomplete: keep from ESC and wait for more input
 							mp_InputBuffer = mp_InputBuffer.f_Extract(pParse - pStartParse);
 
 							return;
+						}
+
+						if (Result == ESequenceParse::mc_Interrupted)
+						{
+							fp_EmitLegacyAlt(ch32('['));
+							pParse += 2;
+
+							break;
 						}
 
 						pParse = pSequence;
@@ -491,6 +752,11 @@ namespace NMib::NCommandLine
 				case 'O': // SS3
 					{
 						++pSequence;
+
+						ch8 const *pParamsStart = pSequence;
+						while (pSequence < pEnd && (fg_CharIsNumber(*pSequence) || *pSequence == ';'))
+							++pSequence;
+
 						if (pSequence >= pEnd)
 						{
 							mp_InputBuffer = mp_InputBuffer.f_Extract(pParse - pStartParse);
@@ -498,15 +764,55 @@ namespace NMib::NCommandLine
 							return;
 						}
 
-						ch32 ScanCode = fg_LetterKeyCode(*pSequence);
+						CStrPtr Params(pParamsStart, pSequence - pParamsStart);
+						// xterm sends ESC O SP for keypad Space, outside the usual range of final bytes.
+						bool bIsFinal = (*pSequence >= 0x40 && *pSequence <= 0x7E) || *pSequence == ' ';
+
+						CSS3Key Key = bIsFinal ? fg_DecodeSS3Final(*pSequence) : CSS3Key();
+
+						if (Key.m_Final == ESS3Final::mc_NotSS3)
+						{
+							fp_EmitLegacyAlt(ch32('O'));
+							pParse += 2;
+
+							break;
+						}
+
 						++pSequence;
 
-						if (ScanCode)
+						if (Key.m_Final == ESS3Final::mc_NoKey)
 						{
-							CKeyEvent Event;
-							Event.m_ScanCode = ScanCode;
-							fp_EmitKey(fg_Move(Event));
+							pParse = pSequence;
+
+							break;
 						}
+
+						// The last parameter encodes the eight modifier bits plus one. Some terminals prefix it with 1 and a semicolon.
+						constexpr int32 c_MaxModifiers = 256;
+
+						CStrPtr Pieces[2];
+						umint nPieces = fg_SplitPieces(Params, ';', Pieces);
+
+						NStorage::TCOptional<int32> Modifiers;
+						if (nPieces <= 2)
+							Modifiers = fg_ParseDecimalField(Pieces[nPieces - 1]);
+
+						if (nPieces > 2 || (!Pieces[nPieces - 1].f_IsEmpty() && !Modifiers) || (Modifiers && *Modifiers > c_MaxModifiers))
+						{
+							pParse = pSequence;
+
+							break;
+						}
+
+						CKeyEvent Event;
+						Event.m_ScanCode = Key.m_ScanCode;
+						Event.m_Modifiers = (Modifiers ? fg_DecodeModifiers(*Modifiers) : EKeyModifier::mc_None) | Key.m_Modifiers;
+
+						constexpr EKeyModifier c_ChordModifiers = EKeyModifier::mc_Ctrl | EKeyModifier::mc_Alt | EKeyModifier::mc_Super | EKeyModifier::mc_Hyper | EKeyModifier::mc_Meta;
+						if (Key.m_Final == ESS3Final::mc_Printable && !fg_IsSet(Event.m_Modifiers, c_ChordModifiers))
+							Event.m_Text = fg_CharToString(Key.m_ScanCode);
+
+						fp_EmitKey(fg_Move(Event));
 
 						pParse = pSequence;
 
@@ -519,24 +825,33 @@ namespace NMib::NCommandLine
 				case '^': // PM
 				case '_': // APC
 					{
-						// String sequences terminate with ST (ESC \) or BEL; skip their payload
+						// Treat BEL or ST (ESC followed by a backslash) as the terminator. Any other ESC can start a new sequence.
+						ch8 Introducer = *pSequence;
 						++pSequence;
 
-						bool bTerminated = false;
+						ESequenceParse Result = ESequenceParse::mc_Incomplete;
 						while (pSequence < pEnd)
 						{
 							if (*pSequence == '\x07')
 							{
 								++pSequence;
-								bTerminated = true;
+								Result = ESequenceParse::mc_Complete;
 
 								break;
 							}
 
-							if (*pSequence == '\x1B' && pSequence + 1 < pEnd && *(pSequence + 1) == '\\')
+							if (*pSequence == '\x1B')
 							{
-								pSequence += 2;
-								bTerminated = true;
+								if (pSequence + 1 >= pEnd)
+									break;
+
+								if (*(pSequence + 1) == '\\')
+								{
+									pSequence += 2;
+									Result = ESequenceParse::mc_Complete;
+								}
+								else
+									Result = ESequenceParse::mc_Interrupted;
 
 								break;
 							}
@@ -544,7 +859,7 @@ namespace NMib::NCommandLine
 							++pSequence;
 						}
 
-						if (!bTerminated)
+						if (Result == ESequenceParse::mc_Incomplete)
 						{
 							// Incomplete: keep from ESC so the remaining payload is not parsed as keystrokes
 							mp_InputBuffer = mp_InputBuffer.f_Extract(pParse - pStartParse);
@@ -552,15 +867,14 @@ namespace NMib::NCommandLine
 							return;
 						}
 
-						pParse = pSequence;
+						if (Result == ESequenceParse::mc_Interrupted)
+						{
+							fp_EmitLegacyAlt(ch32(Introducer));
+							pParse += 2;
 
-						break;
-					}
+							break;
+						}
 
-				case 'N': // SS2
-				case '\\': // ST
-					{
-						++pSequence;
 						pParse = pSequence;
 
 						break;
@@ -590,6 +904,20 @@ namespace NMib::NCommandLine
 						else if ((Lead & uch8(0xF8)) == uch8(0xF0))
 							SequenceLen = 4;
 
+						// If UTF-8 breaks off, use the lead byte as Latin-1 for Alt and discard only its continuation bytes.
+						// The byte that interrupted it may start another key.
+						umint nContinuation = 0;
+						while (nContinuation + 1 < SequenceLen && pSequence + nContinuation + 1 < pEnd && (uch8(pSequence[nContinuation + 1]) & uch8(0xC0)) == uch8(0x80))
+							++nContinuation;
+
+						if (nContinuation + 1 < SequenceLen && pSequence + nContinuation + 1 < pEnd)
+						{
+							fp_EmitLegacyAlt(ch32(Lead));
+							pParse = pSequence + nContinuation + 1;
+
+							break;
+						}
+
 						if (umint(pEnd - pSequence) < SequenceLen)
 						{
 							// Incomplete: keep from ESC and wait for more input
@@ -605,11 +933,7 @@ namespace NMib::NCommandLine
 								Character = *iSequence;
 						}
 
-						CKeyEvent Event;
-						Event.m_ScanCode = Character;
-						Event.m_Modifiers = EKeyModifier::mc_Alt;
-						Event.m_Text = fg_CharToString(Character);
-						fp_EmitKey(fg_Move(Event));
+						fp_EmitLegacyAlt(Character);
 
 						pSequence += SequenceLen;
 						pParse = pSequence;
@@ -680,27 +1004,72 @@ namespace NMib::NCommandLine
 		mp_InputBuffer = mp_InputBuffer.f_Extract(pFinishedParse - pStartParse);
 	}
 
-	bool CAnsiEncodingParseInput::f_HasBufferedInput() const
+	// Returns whether a timeout can resolve the buffered input. An incomplete UTF-8 character without
+	// an ESC prefix can only be resolved by more input.
+	bool CAnsiEncodingParseInput::f_HasPendingInput() const
 	{
-		return !mp_InputBuffer.f_IsEmpty();
+		return mp_bInPaste || (!mp_InputBuffer.f_IsEmpty() && *mp_InputBuffer.f_GetStr() == '\x1B');
 	}
 
-	void CAnsiEncodingParseInput::f_Flush()
+	// Call once per quiet interval while f_HasPendingInput() is true. A true return requests another call.
+	// At end of input, call repeatedly until false. Callbacks have the same restrictions as in f_AddInput.
+	// Outside a paste, the first call emits a lone ESC as Escape. On the second call, interpret an
+	// unfinished escape sequence as an Alt shortcut and parse the remaining input again.
+	// Use the byte after ESC as the Alt key's character, interpreting a UTF-8 lead byte as Latin-1
+	// and discarding any continuation bytes.
+	// After mc_nPasteQuietFlushes calls without input, deliver an unterminated paste including any partial end marker.
+	bool CAnsiEncodingParseInput::f_Flush()
 	{
-		if (mp_InputBuffer.f_IsEmpty())
-			return;
+		if (!f_HasPendingInput())
+			return false;
 
-		// An incomplete UTF-8 codepoint can only be completed by more input
-		if (*mp_InputBuffer.f_GetStr() != '\x1B')
-			return;
+		++mp_nQuietFlushes;
 
-		// No continuation arrived for the buffered escape: it is the Escape key after all
-		CKeyEvent Event;
-		Event.m_ScanCode = ch32(EKey::mc_Escape);
-		fp_EmitKey(fg_Move(Event));
+		if (mp_bInPaste)
+		{
+			if (mp_nQuietFlushes < mc_nPasteQuietFlushes)
+				return true;
 
-		CStr Remaining = mp_InputBuffer.f_Extract(1);
+			mp_PasteText += mp_InputBuffer;
+			mp_InputBuffer.f_Clear();
+			fp_EndPaste();
+
+			return f_HasPendingInput();
+		}
+
+		if (mp_InputBuffer.f_GetLen() == 1)
+		{
+			mp_InputBuffer.f_Clear();
+
+			CKeyEvent Event;
+			Event.m_ScanCode = ch32(EKey::mc_Escape);
+
+			fp_EmitKey(fg_Move(Event));
+
+			return f_HasPendingInput();
+		}
+
+		if (mp_nQuietFlushes < 2)
+			return true;
+
+		ch8 const *pBuffer = mp_InputBuffer.f_GetStr();
+		umint BufferLen = mp_InputBuffer.f_GetLen();
+
+		umint nResolved = 2;
+		if (uch8(pBuffer[1]) >= 0x80)
+		{
+			while (nResolved < BufferLen && (uch8(pBuffer[nResolved]) & uch8(0xC0)) == uch8(0x80))
+				++nResolved;
+		}
+
+		ch32 AltCharacter = ch32(uch8(pBuffer[1]));
+		CStr Remaining = mp_InputBuffer.f_Extract(nResolved);
 		mp_InputBuffer.f_Clear();
-		f_AddInput(Remaining);
+
+		fp_EmitLegacyAlt(AltCharacter);
+
+		fp_Parse(Remaining);
+
+		return f_HasPendingInput();
 	}
 }

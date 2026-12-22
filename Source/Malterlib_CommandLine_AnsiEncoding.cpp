@@ -443,6 +443,12 @@ namespace NMib::NCommandLine
 		return NStr::CFStr24::CFormat("\x1B[?1002{}\x1B[?1006{}") << (_bEnable ? "h" : "l") << (_bEnable ? "h" : "l");
 	}
 
+	// Returns the mode 2004 control sequence. Set m_fOnPaste to handle text between CSI 200~ and CSI 201~ as a paste.
+	NStr::CFStr24 CAnsiEncoding::f_EnableBracketedPaste(bool _bEnable) const
+	{
+		return NStr::CFStr24::CFormat("\x1B[?2004{}") << (_bEnable ? "h" : "l");
+	}
+
 	NStr::CFStr24 CAnsiEncoding::f_PushComprehensiveKeyHandling(EComprehensiveKeyFlags _KeyHandlingFlags) const
 	{
 		return NStr::CFStr24::CFormat("\x1B[>{}u") << uint8(_KeyHandlingFlags);
