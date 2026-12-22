@@ -772,6 +772,12 @@ namespace
 									, "Default"_o= false
 									, "Description"_o= "Boolean"
 								}
+								, "DateOpt?"_o=
+								{
+									"Names"_o= _o["--date"]
+									, "Default"_o= NTime::CTime()
+									, "Description"_o= "Date"
+								}
 								, "ArrayOpt?"_o=
 								{
 									"Names"_o= _o["--array"]
@@ -867,7 +873,226 @@ namespace
 					DMibExpectException
 						(
 							pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", "notanumber"), EAnsiEncodingFlag_None)
-							, DMibErrorInstanceExceptionVector("--int: Failed to parse \"notanumber\" as a integer value\n\nTo see command syntax, run command with '-?'\n", {})
+							, DMibErrorInstanceExceptionVector("--int: Expected an integer, got \"notanumber\"\n\nTo see command syntax, run command with '-?'\n", {})
+						)
+					;
+				};
+
+				{
+					DMibTestPath("Integer limits and bases");
+
+					Client.f_RunCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", "9223372036854775807"));
+
+					DMibExpect(RunParams["IntOpt"].f_Integer(), ==, TCLimitsInt<int64>::mc_Max);
+
+					Client.f_RunCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", "-9223372036854775808"));
+
+					DMibExpect(RunParams["IntOpt"].f_Integer(), ==, TCLimitsInt<int64>::mc_Min);
+
+					Client.f_RunCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", "0x1F"));
+
+					DMibExpect(RunParams["IntOpt"].f_Integer(), ==, 31);
+				};
+
+				{
+					DMibTestPath("Out of range integer throws");
+
+					auto fCheckOutOfRange = [&](CStr const &_Value)
+						{
+							DMibTestPath(_Value);
+
+							DMibExpectException
+								(
+									pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", _Value), EAnsiEncodingFlag_None)
+									, DMibErrorInstanceExceptionVector
+									(
+										fg_Format("--int: \"{}\" is outside the signed 64-bit integer range\n\nTo see command syntax, run command with '-?'\n", _Value)
+										, {}
+									)
+								)
+							;
+						}
+					;
+
+					fCheckOutOfRange("9223372036854775808");
+					fCheckOutOfRange("-9223372036854775809");
+					fCheckOutOfRange("18446744073709551617");
+					fCheckOutOfRange("0x10000000000000000");
+				};
+
+				{
+					DMibTestPath("Integer bases and white space");
+
+					Client.f_RunCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", "0b101"));
+
+					DMibExpect(RunParams["IntOpt"].f_Integer(), ==, 5);
+
+					Client.f_RunCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", "0o17"));
+
+					DMibExpect(RunParams["IntOpt"].f_Integer(), ==, 15);
+
+					Client.f_RunCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", "-0x10 "));
+
+					DMibExpect(RunParams["IntOpt"].f_Integer(), ==, -16);
+				};
+
+				{
+					DMibTestPath("Malformed integer throws");
+
+					auto fCheckMalformed = [&](CStr const &_Value)
+						{
+							DMibTestPath(_Value);
+
+							DMibExpectException
+								(
+									pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", fg_Format("--int={}", _Value)), EAnsiEncodingFlag_None)
+									, DMibErrorInstanceExceptionVector(fg_Format("--int: Expected an integer, got \"{}\"\n\nTo see command syntax, run command with '-?'\n", _Value), {})
+								)
+							;
+						}
+					;
+
+					fCheckMalformed("5 abc");
+					fCheckMalformed("+-5");
+					fCheckMalformed("--5");
+					fCheckMalformed("0b102");
+				};
+
+				{
+					DMibTestPath("Date");
+
+					DMibExpectNoException(pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--date=2024-02-03 10:20"), EAnsiEncodingFlag_None));
+
+					auto fCheckError = [&](CStr const &_Date, CStr const &_Error)
+						{
+							DMibTestPath(_Date.f_Replace("\t", "<Tab>"));
+
+							DMibExpectException
+								(
+									pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", fg_Format("--date={}", _Date)), EAnsiEncodingFlag_None)
+									, DMibErrorInstanceExceptionVector
+									(
+										fg_Format
+										(
+											"--date: Failed to parse \"{}\" as a date: {}. Date format is: Year-Month-Day"
+											" [Hour[:Minute[:Second[.Fraction]]]]\n\nTo see command syntax, run command with '-?'\n"
+											, _Date
+											, _Error
+										)
+										, {}
+									)
+								)
+							;
+						}
+					;
+
+					auto fCheckOutOfRange = [&](CStr const &_Date, CStr const &_Field)
+						{
+							fCheckError(_Date, fg_Format("\"{}\" is out of range", _Field));
+						}
+					;
+
+					// This month would wrap to January in uint32.
+					fCheckOutOfRange("2024-4294967297-01", "4294967297");
+
+					fCheckOutOfRange("577039110549-01-01", "577039110549");
+					fCheckOutOfRange("-7514938707-12-31", "-7514938707");
+					fCheckOutOfRange("-9000000000000-01-01", "-9000000000000");
+
+					// The year fits, but the date or time falls outside the range of CTime.
+					fCheckError("-7514938706-11-22 23:59:59", "Date is outside the supported range");
+					fCheckError("577039110548-10-01 07:00:15", "Date is outside the supported range");
+					fCheckError("577039110548-10-02", "Date is outside the supported range");
+
+					fCheckError("2024-01-01 10:", "Missing minute");
+					fCheckError("2024-01-01 10:20:", "Missing second");
+					fCheckError("2024-01-01 10:20:30.", "Expected digits after the decimal point");
+
+					fCheckError("2024-01-01 10:20:30.e5", "Expected digits after the decimal point");
+					fCheckError("2024-01-01 10:20:30.5e", "Unexpected text \"e\"");
+					fCheckError("2024-01-01 10:20:30.5e-1", "Unexpected text \"e-1\"");
+
+					fCheckError("2024", "Missing month");
+					fCheckError("2024-", "Missing month");
+					fCheckError("2024-01", "Missing day");
+
+					fCheckError("2024 -01-01", "Unexpected text \" -01-01\"");
+					fCheckError("2024-01 -01", "Unexpected text \" -01\"");
+					fCheckError("2024-01-01\t10:20", "Unexpected text \"\t10:20\"");
+
+					fCheckError("2024-01-01 10 20", "Unexpected text \" 20\"");
+					fCheckError("2024-01-01 10:20 5", "Unexpected text \" 5\"");
+
+					fCheckError("2024-01-01 10:20:30 5", "Unexpected text \" 5\"");
+					fCheckError("2024-01-01 10:20:0x1A 5", "Unexpected text \" 5\"");
+
+					// The trailing x makes this a syntax error even though the digits alone overflow.
+					fCheckError("2024-99999999999999999999x-01", "Expected an integer field, got \"99999999999999999999x\"");
+
+					fCheckError("2024-01-01  10:20", "Expected an integer field, got \" 10:20\"");
+
+					fCheckError("2024--05-01", "Expected an integer field, got \"-05-01\"");
+					fCheckError("2024-+5-01", "Expected an integer field, got \"+5\"");
+
+					// The fractional part rounds to 1.0 in fp64.
+					fCheckError("2024-01-01 00:00:59.99999999999999999", "Invalid fraction");
+
+					auto fCheckAccepted = [&](CStr const &_Date, NTime::CTime const &_Expected)
+						{
+							DMibTestPath(_Date);
+
+							RunParams = CEJsonSorted();
+
+							Client.f_RunCommandLine(fg_CreateVector<CStr>("App", "--cmd", fg_Format("--date={}", _Date)));
+
+							DMibAssertTrue(RunParams["DateOpt"].f_IsDate());
+							DMibExpect(RunParams["DateOpt"].f_Date(), ==, _Expected);
+						}
+					;
+
+					fCheckAccepted("-100-01-01", NTime::CTimeConvert::fs_CreateTime(-100, 1, 1));
+
+					fCheckAccepted("-7514938706-11-23", NTime::CTimeConvert::fs_CreateTime(-7514938706, 11, 23));
+					fCheckAccepted("-7514938706-12-01", NTime::CTimeConvert::fs_CreateTime(-7514938706, 12, 1));
+					fCheckAccepted("577039110548-01-01", NTime::CTimeConvert::fs_CreateTime(577039110548, 1, 1));
+					fCheckAccepted("577039110548-10-01 07:00:14", NTime::CTimeConvert::fs_CreateTime(577039110548, 10, 1, 7, 0, 14));
+					fCheckAccepted("577039110548-10-01 07:00:14.5", NTime::CTimeConvert::fs_CreateTime(577039110548, 10, 1, 7, 0, 14, 0.5));
+
+					fCheckAccepted("2024-01-01 ", NTime::CTimeConvert::fs_CreateTime(2024, 1, 1));
+					fCheckAccepted("2024-01-01 10 ", NTime::CTimeConvert::fs_CreateTime(2024, 1, 1, 10));
+					fCheckAccepted("2024-01-01 10:20 ", NTime::CTimeConvert::fs_CreateTime(2024, 1, 1, 10, 20));
+					fCheckAccepted("2024-01-01 10:20:30.5 ", NTime::CTimeConvert::fs_CreateTime(2024, 1, 1, 10, 20, 30, 0.5));
+
+					fCheckAccepted(" INVALID ", NTime::CTime());
+				};
+
+				{
+					DMibTestPath("Embedded NUL throws");
+
+					// Unlike argv, a vector of CStr arguments can contain embedded NULs.
+					CStr IntValue;
+					IntValue.f_AddStr("5 \0abc", 6);
+
+					DMibExpectExceptionType(pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--int", IntValue), EAnsiEncodingFlag_None), NException::CException);
+
+					CStr BoolValue;
+					BoolValue.f_AddStr("--bool=1 \0x", 11);
+
+					DMibExpectExceptionType(pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", BoolValue), EAnsiEncodingFlag_None), NException::CException);
+
+					CStr DateValue;
+					DateValue.f_AddStr("2024-01-01\0x", 12);
+
+					DMibExpectExceptionType(pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--date", DateValue), EAnsiEncodingFlag_None), NException::CException);
+				};
+
+				{
+					DMibTestPath("Out of range boolean throws");
+
+					DMibExpectException
+						(
+							pSpec->f_ParseCommandLine(fg_CreateVector<CStr>("App", "--cmd", "--bool=18446744073709551617"), EAnsiEncodingFlag_None)
+							, DMibErrorInstanceExceptionVector("--bool: Failed to parse \"18446744073709551617\" as a boolean value\n\nTo see command syntax, run command with '-?'\n", {})
 						)
 					;
 				};
@@ -2016,6 +2241,56 @@ namespace
 						}
 					;
 					DMibExpectException(Internal.f_ValidateParams(**pCommand, Params), DMibErrorInstance("Unexpected parameter 'Unknown' in command params"));
+				};
+
+				{
+					DMibTestPath("Float for integer option");
+
+					Section.f_RegisterDirectCommand
+						(
+							{
+								"Names"_o= _o["--int-cmd"]
+								, "Description"_o= "Test"
+								, "Options"_o=
+								{
+									"IntOpt?"_o=
+									{
+										"Names"_o= _o["--int"]
+										, "Default"_o= 0
+										, "Description"_o= "Integer"
+									}
+								}
+							}
+							, [](CEJsonSorted const &_Params, CCommandLineClient &_CommandLineClient) -> uint32
+							{
+								return 0;
+							}
+						)
+					;
+
+					auto *pIntCommand = Internal.m_CommandByName.f_FindEqual("--int-cmd");
+
+					DMibAssertTrue(pIntCommand != nullptr);
+
+					auto fParams = [](fp64 _Value) -> CEJsonSorted
+						{
+							return
+								{
+									"Command"_= "--int-cmd"
+									, "IntOpt"_= _Value
+								}
+							;
+						}
+					;
+
+					CEJsonSorted Valid = Internal.f_ValidateParams(**pIntCommand, fParams(2.6));
+
+					DMibExpect(Valid["IntOpt"].f_Integer(), ==, 3);
+
+					DMibExpectExceptionType(Internal.f_ValidateParams(**pIntCommand, fParams(1e30)), NException::CException);
+					DMibExpectExceptionType(Internal.f_ValidateParams(**pIntCommand, fParams(9.3e18)), NException::CException);
+					DMibExpectExceptionType(Internal.f_ValidateParams(**pIntCommand, fParams(-9.3e18)), NException::CException);
+					DMibExpectExceptionType(Internal.f_ValidateParams(**pIntCommand, fParams(fp64::fs_Inf())), NException::CException);
 				};
 			};
 		};

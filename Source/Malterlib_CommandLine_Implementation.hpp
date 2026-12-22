@@ -53,7 +53,7 @@ namespace NMib::NCommandLine
 
 			bool bOptional = false;
 			bool bVector = false;
-			CStr Identifier = fg_ParseIdentifier(Option.f_Name(), bOptional, bVector);
+			CStr Identifier = NPrivate::fg_ParseIdentifier(Option.f_Name(), bOptional, bVector);
 
 			if (bVector)
 				DMibError("... vector form is not supported supported for options");
@@ -115,7 +115,7 @@ namespace NMib::NCommandLine
 			auto &Option = fg_Const(OptionMutable);
 			bool bOptional = false;
 			bool bVector = false;
-			CStr Identifier = fg_ParseIdentifier(Option.f_Name(), bOptional, bVector);
+			CStr Identifier = NPrivate::fg_ParseIdentifier(Option.f_Name(), bOptional, bVector);
 
 			if (bVector)
 				DMibError("... vector form is not supported supported for options");
@@ -227,7 +227,7 @@ namespace NMib::NCommandLine
 			m_CommandByName[Name] = &NewCommand;
 		}
 
-		fg_ParseDescription(CommandDescription, NewCommand.m_ShortDescription, NewCommand.m_LongDescription);
+		NPrivate::fg_ParseDescription(CommandDescription, NewCommand.m_ShortDescription, NewCommand.m_LongDescription);
 
 		if (auto *pStatus = CommandDescription.f_GetMember("Status"))
 		{
@@ -288,7 +288,7 @@ namespace NMib::NCommandLine
 				auto &Parameter = fg_Const(ParameterMutable);
 				bool bOptional = false;
 				bool bVector = false;
-				CStr Identifier = fg_ParseIdentifier(Parameter.f_Name(), bOptional, bVector);
+				CStr Identifier = NPrivate::fg_ParseIdentifier(Parameter.f_Name(), bOptional, bVector);
 
 				if (bWasVector)
 					DMibError("Previous parameter was a vector so no further parameters can be specified.");

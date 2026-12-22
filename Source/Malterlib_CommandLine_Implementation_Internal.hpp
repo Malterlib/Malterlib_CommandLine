@@ -8,43 +8,6 @@
 
 namespace NMib::NCommandLine
 {
-	[[maybe_unused]] static NStr::CStr fg_ParseIdentifier(NStr::CStr const &_Name, bool &o_bIsOptional, bool &o_bIsVector)
-	{
-		if (_Name.f_IsEmpty())
-			DMibError("You cannot specify an empty identifier. If you want to match any key use '*' as identifier.");
-
-		if (_Name == "*")
-		{
-			o_bIsOptional = false;
-			o_bIsVector = false;
-			return _Name;
-		}
-
-		NStr::CStr Identifier = _Name;
-		o_bIsOptional = false;
-		if (Identifier[Identifier.f_GetLen() - 1] == '?')
-		{
-			o_bIsOptional = true;
-			Identifier = Identifier.f_Left(Identifier.f_GetLen() - 1);
-		}
-
-		o_bIsVector = false;
-		if (Identifier.f_GetLen() >= 3 && Identifier.f_FindReverse("...") == Identifier.f_GetLen() - 3)
-		{
-			o_bIsVector = true;
-			Identifier = Identifier.f_Left(Identifier.f_GetLen() - 3);
-		}
-
-		return Identifier;
-	}
-
-	[[maybe_unused]] static void fg_ParseDescription(NEncoding::CEJsonOrdered const &_Object, NStr::CStr &o_Short, NStr::CStr &o_Long)
-	{
-		NStr::CStr Description = _Object["Description"].f_String();
-		o_Short = fg_GetStrLineSep(Description).f_Trim();
-		o_Long = Description.f_Trim();
-	}
-
 	template <typename t_CCustomization>
 	uint32 TCCommandLineSpecification<t_CCustomization>::CInternal::fs_ColorRGB(EColor _Color)
 	{
@@ -228,7 +191,7 @@ namespace NMib::NCommandLine
 		if (m_Default.f_IsValid())
 			m_Default = f_ConvertValue(m_Default, EColor_None, NCommandLine::EAnsiEncodingFlag_None); // This will do checking to make sure that the default value matches the template
 
-		fg_ParseDescription(_Value, m_ShortDescription, m_LongDescription);
+		NPrivate::fg_ParseDescription(_Value, m_ShortDescription, m_LongDescription);
 	}
 
 	template <typename t_CCustomization>
@@ -424,7 +387,7 @@ namespace NMib::NCommandLine
 				{
 					bool bOptional = false;
 					bool bVector = false;
-					NStr::CStr Identifier = fg_ParseIdentifier(TemplateMember.f_Name(), bOptional, bVector);
+					NStr::CStr Identifier = NPrivate::fg_ParseIdentifier(TemplateMember.f_Name(), bOptional, bVector);
 
 					if (bVector)
 						DMibError("... vector form is not supported supported for object members");
@@ -462,12 +425,6 @@ namespace NMib::NCommandLine
 
 #define DMibCommandLineConvertException(d_Description) DMibImpError(CCommandLineConvertException, d_Description)
 
-	static inline void fg_CheckType(NEncoding::CEJsonSorted const &_Value, NEncoding::EEJsonType _Type)
-	{
-		if (_Value.f_EType() != _Type)
-			DMibError(fg_Format("Expected '{}' but got '{}': {}", NEncoding::fg_EJsonTypeToString(_Type), NEncoding::fg_EJsonTypeToString(_Value.f_EType()), _Value).f_TrimRight());
-	}
-
 	template <typename t_CCustomization>
 	auto TCCommandLineSpecification<t_CCustomization>::CInternal::CValue::fp_ConvertValue
 		(
@@ -489,7 +446,7 @@ namespace NMib::NCommandLine
 			{
 			case EEJsonType_String:
 				{
-					fg_CheckType(_Value, _Template.f_EType());
+					NPrivate::fg_CheckType(_Value, _Template.f_EType());
 					Return = _Value.f_String();
 				}
 				break;
@@ -497,19 +454,30 @@ namespace NMib::NCommandLine
 				{
 					if (_bStrict)
 					{
-						fg_CheckType(_Value, _Template.f_EType());
+						NPrivate::fg_CheckType(_Value, _Template.f_EType());
 						Return = _Value.f_Integer();
 					}
 					else if (_Value.f_IsString())
 					{
-						int64 Value = _Value.f_String().f_ToIntExact(TCLimitsInt<int64>::mc_Max);
-						if (Value == TCLimitsInt<int64>::mc_Max)
-						{
-							Value = _Value.f_String().f_ToIntExact(TCLimitsInt<int64>::mc_Min);
-							if (Value == TCLimitsInt<int64>::mc_Min)
-								DMibError(fg_Format("Failed to parse {} as a integer value", fs_Color("\"{}\""_f << _Value.f_String(), EColor_String, _AnsiFlags)));
-						}
+						int64 Value = 0;
+						auto Result = NPrivate::fg_ParseInt64(_Value.f_String(), Value);
+
+						if (Result == NPrivate::EParseIntegerResult::mc_Invalid)
+							DMibError(fg_Format("Expected an integer, got {}", fs_Color("\"{}\""_f << _Value.f_String(), EColor_String, _AnsiFlags)));
+						else if (Result == NPrivate::EParseIntegerResult::mc_OutOfRange)
+							DMibError(fg_Format("{} is outside the signed 64-bit integer range", fs_Color("\"{}\""_f << _Value.f_String(), EColor_String, _AnsiFlags)));
+
 						Return = Value;
+					}
+					else if (_Value.f_IsFloat())
+					{
+						// Converting an out-of-range float to int64 is undefined. The maximum rounds up to 2^63 in fp64, so use an exclusive upper bound.
+						fp64 Value = _Value.f_Float();
+						fp64 Limit = -fp64(TCLimitsInt<int64>::mc_Min);
+						if (!(Value >= -Limit && Value < Limit))
+							DMibError(fg_Format("{} is outside the signed 64-bit integer range", fs_Color("{}"_f << Value, EColor_Number, _AnsiFlags)));
+
+						Return = Value.f_ToIntRound();
 					}
 					else
 						Return = _Value.f_AsInteger();
@@ -519,7 +487,7 @@ namespace NMib::NCommandLine
 				{
 					if (_bStrict)
 					{
-						fg_CheckType(_Value, _Template.f_EType());
+						NPrivate::fg_CheckType(_Value, _Template.f_EType());
 						Return = _Value.f_Float();
 					}
 					else if (_Value.f_IsString())
@@ -537,7 +505,7 @@ namespace NMib::NCommandLine
 				{
 					if (_bStrict)
 					{
-						fg_CheckType(_Value, _Template.f_EType());
+						NPrivate::fg_CheckType(_Value, _Template.f_EType());
 						Return = _Value.f_Boolean();
 					}
 					else if (_Value.f_IsString())
@@ -548,7 +516,10 @@ namespace NMib::NCommandLine
 							Return = false;
 						else
 						{
-							int64 Value = _Value.f_String().f_ToIntExact(TCLimitsInt<int64>::mc_Max);
+							int64 Value = -1;
+							if (NPrivate::fg_ParseInt64(_Value.f_String(), Value) != NPrivate::EParseIntegerResult::mc_Parsed)
+								Value = -1;
+
 							if (Value == 1)
 								Return = true;
 							else if (Value == 0)
@@ -600,56 +571,127 @@ namespace NMib::NCommandLine
 						}
 					;
 
-					auto fParseInt = [&](ch8 const * &_pParse, auto _Type, ch8 const *_pTerminators)
+					// Only the year can start with a sign. A second '-' before the month denotes an empty field.
+					auto fParseInt = [&](ch8 const * &o_pParse, ch8 _Terminator, int64 _Min, int64 _Max, bool _bSigned = false) -> int64
 						{
-							bool bFailed = false;
-							auto Return = fg_StrToIntParse(_pParse, _Type, _pTerminators, false, EStrToIntParseMode_Base10, &bFailed);
-							if (bFailed)
-								fReportError(fg_Format("Failed to parse {} as a integer", fs_Color("\"{}\""_f << _pParse, EColor_String, _AnsiFlags)));
-							if (*_pParse == _pTerminators[0])
-								++_pParse;
-							return Return;
+							bool bHasSign = *o_pParse == '+' || *o_pParse == '-';
+
+							ch8 const *pFieldEnd = o_pParse;
+							if (bHasSign && _bSigned)
+								++pFieldEnd;
+
+							while (*pFieldEnd && *pFieldEnd != _Terminator && !fg_CharIsWhiteSpace(*pFieldEnd))
+								++pFieldEnd;
+
+							// Include the rest of the input when the field is empty so the offending separator is visible.
+							auto fField = [&]
+								{
+									CStr Field = pFieldEnd == o_pParse ? CStr(o_pParse) : CStr(o_pParse, pFieldEnd - o_pParse);
+
+									return fs_Color("\"{}\""_f << Field, EColor_String, _AnsiFlags);
+								}
+							;
+
+							ch8 const *pParse = o_pParse;
+							int64 Value = 0;
+							auto Result = NPrivate::fg_ParseInt64(pParse, Value);
+
+							if (Result == NPrivate::EParseIntegerResult::mc_Invalid || pParse != pFieldEnd || (bHasSign && !_bSigned))
+								fReportError(fg_Format("Expected an integer field, got {}", fField()));
+
+							if (Result == NPrivate::EParseIntegerResult::mc_OutOfRange || Value < _Min || Value > _Max)
+								fReportError(fg_Format("{} is out of range", fField()));
+
+							o_pParse = pFieldEnd;
+							if (*o_pParse == _Terminator)
+								++o_pParse;
+
+							return Value;
 						}
 					;
 
-					if (_Value.f_String() == "INVALID")
+					// The field parser stops at the first NUL, but callers can supply a longer string.
+					CStr const &RawString = _Value.f_String();
+					for (umint iChar = 0; iChar < RawString.f_GetLen(); ++iChar)
+					{
+						if (!RawString.f_GetStr()[iChar])
+							fReportError("Dates cannot contain a NUL character");
+					}
+
+					CStr DateString = RawString.f_Trim();
+
+					if (DateString == "INVALID")
 					{
 						Return = NTime::CTime();
 						break;
 					}
 
-					ch8 const *pParse = _Value.f_String();
+					ch8 const *pParse = DateString.f_GetStr();
 
-					fg_ParseWhiteSpace(pParse);
 					if (!*pParse)
 						fReportError("Missing year");
-					int64 Year = fParseInt(pParse, int64(), "-");
-					if (!*pParse)
-						fReportError("Missing month");
-					uint32 Month = fParseInt(pParse, uint32(), "-");
-					if (!*pParse)
-						fReportError("Missing day");
-					uint32 Day = fParseInt(pParse, uint32(), " ");
+
+					// fParseInt consumes the separator. Once present, it makes even an optional field mandatory.
+					auto fHasNextField = [&](ch8 _Separator, ch8 const *_pMissing, bool _bRequired = false) -> bool
+						{
+							if (!*pParse)
+							{
+								if (_bRequired || pParse[-1] == _Separator)
+									fReportError(_pMissing);
+
+								return false;
+							}
+
+							if (pParse[-1] != _Separator)
+								fReportError(fg_Format("Unexpected text {}", fs_Color("\"{}\""_f << pParse, EColor_String, _AnsiFlags)));
+
+							return true;
+						}
+					;
+
+					using CTimeConst = NTime::NPrivate::CConst;
+
+					int64 Year = fParseInt(pParse, '-', CTimeConst::mc_StartOfTimeYear, CTimeConst::mc_MaxYear, true);
+
+					fHasNextField('-', "Missing month", true);
+					uint32 Month = uint32(fParseInt(pParse, '-', 0, TCLimitsInt<uint32>::mc_Max));
+
+					fHasNextField('-', "Missing day", true);
+					uint32 Day = uint32(fParseInt(pParse, ' ', 0, TCLimitsInt<uint32>::mc_Max));
+
 					uint32 Hour = 0;
 					uint32 Minute = 0;
 					uint32 Second = 0;
 					fp64 Fraction = 0;
-					if (*pParse)
-						Hour = fParseInt(pParse, uint32(), ":");
-					if (*pParse)
-						Minute = fParseInt(pParse, uint32(), ":");
-					if (*pParse)
-						Second = fParseInt(pParse, uint32(), ".");
-					if (*pParse)
+
+					if (fHasNextField(' ', "Missing hour"))
+						Hour = uint32(fParseInt(pParse, ':', 0, TCLimitsInt<uint32>::mc_Max));
+					if (fHasNextField(':', "Missing minute"))
+						Minute = uint32(fParseInt(pParse, ':', 0, TCLimitsInt<uint32>::mc_Max));
+
+					bool bHasFraction = false;
+
+					if (fHasNextField(':', "Missing second"))
 					{
-						--pParse;
-						Fraction = fg_StrToFloatParse(pParse, fp64::fs_Inf(), (ch8 const *)nullptr, false, (ch8 const *)nullptr);
-						if (Fraction == fp64::fs_Inf())
-							fReportError(fg_Format("Failed to parse {} as a float", fs_Color("\"{}\""_f << pParse, EColor_String, _AnsiFlags)));
+						Second = uint32(fParseInt(pParse, '.', 0, TCLimitsInt<uint32>::mc_Max));
+						bHasFraction = fHasNextField('.', "Expected digits after the decimal point");
+					}
+
+					if (bHasFraction)
+					{
+						// The fraction is a sequence of decimal digits. A floating-point parser would also accept an exponent.
+						ch8 const *pDigits = pParse;
+						while (*pParse >= '0' && *pParse <= '9')
+							++pParse;
+
+						if (pParse == pDigits)
+							fReportError("Expected digits after the decimal point");
+
+						Fraction = (CStr("0.") + CStr(pDigits, pParse - pDigits)).f_ToFloatExact(fp64(0.0));
 					}
 
 					if (*pParse)
-						fReportError(fg_Format("Unexpected: {}", pParse));
+						fReportError(fg_Format("Unexpected text {}", fs_Color("\"{}\""_f << pParse, EColor_String, _AnsiFlags)));
 
 					if (fg_Clamp(Month, 1u, 12u) != Month)
 						fReportError("Invalid month");
@@ -661,8 +703,38 @@ namespace NMib::NCommandLine
 						fReportError("Invalid minute");
 					if (fg_Clamp(Second, 0u, 59u) != Second)
 						fReportError("Invalid second");
-					if (fg_Clamp(Fraction, 0.0, 1.0) != Fraction)
+					// A decimal fraction just below one can round to 1.0, outside the range fs_CreateTime accepts.
+					if (!(Fraction >= 0.0 && Fraction < 1.0))
 						fReportError("Invalid fraction");
+
+					// CTime covers only part of its first and last years. Check the full date and time before calling fs_CreateTime.
+					int64 const DateTime[] = {Year, int64(Month) - 1, int64(Day) - 1, Hour, Minute, Second};
+					int64 const StartOfTime[] = {CTimeConst::mc_StartOfTimeYear, CTimeConst::mc_StartOfTimeMonthIndex, CTimeConst::mc_StartOfTimeDayOfMonthIndex, 0, 0, 0};
+					int64 const EndOfTime[] =
+						{
+							CTimeConst::mc_MaxYear
+							, CTimeConst::mc_EndOfTimeMonthIndex
+							, CTimeConst::mc_EndOfTimeDayOfMonthIndex
+							, CTimeConst::mc_EndOfTimeHour
+							, CTimeConst::mc_EndOfTimeMinute
+							, CTimeConst::mc_EndOfTimeSecond
+						}
+					;
+
+					auto fCompare = [&](int64 const (&_Left)[6], int64 const (&_Right)[6]) -> int64
+						{
+							for (umint iPart = 0; iPart < 6; ++iPart)
+							{
+								if (_Left[iPart] != _Right[iPart])
+									return _Left[iPart] < _Right[iPart] ? -1 : 1;
+							}
+
+							return 0;
+						}
+					;
+
+					if (fCompare(DateTime, StartOfTime) < 0 || fCompare(DateTime, EndOfTime) > 0)
+						fReportError("Date is outside the supported range");
 
 					Return = NTime::CTimeConvert::fs_CreateTime(Year, Month, Day, Hour, Minute, Second, Fraction);
 				}
@@ -723,7 +795,7 @@ namespace NMib::NCommandLine
 					CEJsonSorted RawValue;
 					if (_bStrict)
 					{
-						fg_CheckType(_Value, _Template.f_EType());
+						NPrivate::fg_CheckType(_Value, _Template.f_EType());
 						RawValue = _Value.f_Object();
 					}
 					else if (_Value.f_IsObject())
@@ -756,7 +828,7 @@ namespace NMib::NCommandLine
 						{
 							bool bOptional = false;
 							bool bVector = false;
-							CStr Identifier = fg_ParseIdentifier(TemplateMember.f_Name(), bOptional, bVector);
+							CStr Identifier = NPrivate::fg_ParseIdentifier(TemplateMember.f_Name(), bOptional, bVector);
 
 							DMibCheck(!bVector);
 
@@ -799,7 +871,7 @@ namespace NMib::NCommandLine
 					CEJsonSorted RawValue;
 					if (_bStrict)
 					{
-						fg_CheckType(_Value, _Template.f_EType());
+						NPrivate::fg_CheckType(_Value, _Template.f_EType());
 						RawValue = _Value.f_Array();
 					}
 					else if (_Value.f_IsArray())
@@ -849,7 +921,7 @@ namespace NMib::NCommandLine
 			case EEJsonType_Null:
 				if (_bStrict)
 				{
-					fg_CheckType(_Value, _Template.f_EType());
+					NPrivate::fg_CheckType(_Value, _Template.f_EType());
 					Return = nullptr;
 					break;
 				}
@@ -1234,7 +1306,7 @@ namespace NMib::NCommandLine
 
 			bool bOptional = false;
 			bool bVector = false;
-			NStr::CStr Identifier = fg_ParseIdentifier(Option.f_Name(), bOptional, bVector);
+			NStr::CStr Identifier = NPrivate::fg_ParseIdentifier(Option.f_Name(), bOptional, bVector);
 
 			if (bVector)
 				DMibError("... vector form is not supported for options");

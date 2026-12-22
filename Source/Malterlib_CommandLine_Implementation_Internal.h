@@ -8,6 +8,22 @@
 
 namespace NMib::NCommandLine
 {
+	namespace NPrivate
+	{
+		enum class EParseIntegerResult
+		{
+			mc_Parsed
+			, mc_Invalid
+			, mc_OutOfRange
+		};
+
+		NStr::CStr fg_ParseIdentifier(NStr::CStr const &_Name, bool &o_bIsOptional, bool &o_bIsVector);
+		void fg_ParseDescription(NEncoding::CEJsonOrdered const &_Object, NStr::CStr &o_Short, NStr::CStr &o_Long);
+		void fg_CheckType(NEncoding::CEJsonSorted const &_Value, NEncoding::EEJsonType _Type);
+		EParseIntegerResult fg_ParseInt64(ch8 const * &o_pParse, int64 &o_Value);
+		EParseIntegerResult fg_ParseInt64(NStr::CStr const &_String, int64 &o_Value);
+	}
+
 	template <typename t_CCustomization>
 	struct TCCommandLineSpecification<t_CCustomization>::CInternal
 	{
