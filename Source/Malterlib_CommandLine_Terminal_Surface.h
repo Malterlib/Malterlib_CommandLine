@@ -237,17 +237,17 @@ namespace NMib::NCommandLine
 		NStr::CStr f_Render(ETerminalRenderFlag _Flags);
 		NStr::CStr f_DiffRender(CTerminalSurface const &_Previous, ETerminalRenderFlag _Flags);
 
-		CTerminalSize const &f_Size() const;
+		DMibReturnsPart() CTerminalSize const &f_Size() const;
 		CTerminalArea f_Area() const;
-		CChixel const &f_GetChixel(CTerminalPoint const &_Point) const;
+		DMibReturnsPart() CChixel const &f_GetChixel(CTerminalPoint const &_Point) const;
 
 #if DCommandLineSupportOverflow
-		NStr::CStr const *f_GetOverflow(CTerminalPoint const &_Point) const;
+		DMibReturnsPart() NStr::CStr const *f_GetOverflow(CTerminalPoint const &_Point) const;
 #endif
 
 	private:
 #if DCommandLineSupportOverflow
-		NStr::CStr const *fp_FindOverflow(umint _iCell) const;
+		DMibReturnsPart() NStr::CStr const *fp_FindOverflow(umint _iCell) const;
 #endif
 
 		NContainer::TCVector<CChixel> mp_Buffer;
