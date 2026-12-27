@@ -37,6 +37,16 @@ namespace NMib::NCommandLine
 			return Value;
 		}
 
+		// Key codes must be Unicode scalar values, which exclude the surrogate range.
+		NStorage::TCOptional<ch32> fg_ParseKeyCode(CStrPtr const &_Field)
+		{
+			NStorage::TCOptional<int32> Value = fg_ParseDecimalField(_Field);
+			if (!Value || *Value > 0x10FFFF || (*Value >= 0xD800 && *Value <= 0xDFFF))
+				return {};
+
+			return ch32(*Value);
+		}
+
 		EKeyModifier fg_DecodeModifiers(int32 _Param)
 		{
 			if (_Param < 1)
@@ -375,10 +385,23 @@ namespace NMib::NCommandLine
 		case 'u':
 			{
 				// CSI unicode[:shifted[:base]] ; modifiers[:event] ; text [; report-id] u
+				CStrPtr KeyParts[3];
+				umint nKeyParts = fg_SplitPieces(Params[0], ':', KeyParts);
+
+				NStorage::TCOptional<ch32> Key = fg_ParseKeyCode(KeyParts[0]);
+				if (!Key)
+					return;
+
 				CKeyEvent Event;
-				Event.m_ScanCode = ch32(fGetParam(0, 0));
+				Event.m_ScanCode = *Key;
 				Event.m_Modifiers = fg_DecodeModifiers(fGetParam(1, 1));
 				Event.m_HandlingReportID = uint16(fGetParam(3, 0));
+
+				if (nKeyParts == 3)
+				{
+					if (NStorage::TCOptional<ch32> BaseLayoutKey = fg_ParseKeyCode(KeyParts[2]))
+						Event.m_BaseLayoutKey = *BaseLayoutKey;
+				}
 
 				// The handling extension maps legacy-only keys from U+F500 in EKey order: Insert through End, then F1 through F12.
 				if (Event.m_ScanCode >= 0xF500 && Event.m_ScanCode <= 0xF515)
@@ -422,8 +445,6 @@ namespace NMib::NCommandLine
 					ch32 TextCode = Event.m_ScanCode;
 					if (fg_IsSet(Event.m_Modifiers, EKeyModifier::mc_Shift))
 					{
-						CStrPtr KeyParts[3];
-						umint nKeyParts = fg_SplitPieces(Params[0], ':', KeyParts);
 						if (nKeyParts >= 2 && !KeyParts[1].f_IsEmpty())
 							TextCode = ch32(KeyParts[1].f_ToInt(0));
 						else if (TextCode >= 'a' && TextCode <= 'z')

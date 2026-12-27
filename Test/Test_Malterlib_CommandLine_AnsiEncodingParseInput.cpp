@@ -202,6 +202,58 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Base Layout Key");
+
+			// On a Russian layout, Cyrillic с (1089) and С (1057) share the US C key (99).
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[1089::99;5u\x1B[1089:1057:99;6u\x1B[99;5u\x1B[97:65;2u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 4);
+			DMibExpect(Collector.m_KeyEvents[0].m_ScanCode, ==, ch32(1089));
+			DMibExpect(Collector.m_KeyEvents[0].m_BaseLayoutKey, ==, ch32('c'));
+			DMibExpect(Collector.m_KeyEvents[1].m_ScanCode, ==, ch32(1089));
+			DMibExpect(Collector.m_KeyEvents[1].m_BaseLayoutKey, ==, ch32('c'));
+			DMibExpect(Collector.m_KeyEvents[2].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[3].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[3].m_Text, ==, NStr::CStr("A"));
+
+			// Shift+1 needs the reported symbol. Uppercasing a digit cannot produce '!'.
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[49:33;2u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 1);
+			DMibExpect(Collector.m_KeyEvents[0].m_Text, ==, NStr::CStr("!"));
+		}
+
+		{
+			DMibTestPath("Malformed Base Layout Key");
+
+			// An invalid base key leaves the primary key intact.
+			Collector.m_KeyEvents.f_Clear();
+			Collector.m_Parser.f_AddInput("\x1B[1089::99?;5u\x1B[1089::1114112;5u\x1B[1089::99999999999999999999;5u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 3);
+			DMibExpect(Collector.m_KeyEvents[0].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[1].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[2].m_BaseLayoutKey, ==, ch32(0));
+		}
+
+		{
+			DMibTestPath("Key Codes");
+
+			// 55296 is a surrogate. It invalidates the event only in the primary key field.
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[1089::55296;5u\x1B[1089?::99;5u\x1B[55296;5u\x1B[1089::0000000099;5u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 2);
+			DMibExpect(Collector.m_KeyEvents[0].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[1].m_BaseLayoutKey, ==, ch32('c'));
+		}
+
+		{
 			DMibTestPath("Release Event");
 
 			Collector.m_KeyEvents.f_Clear();

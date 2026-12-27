@@ -78,6 +78,7 @@ namespace NMib::NCommandLine
 		EKeyModifier m_Modifiers = EKeyModifier::mc_None;
 		EKeyEventType m_EventType = EKeyEventType::mc_Press;
 		uint16 m_HandlingReportID = 0; // Nonzero while the terminal awaits a handling report for a deferred keybinding.
+		ch32 m_BaseLayoutKey = 0;      // Key at the same physical position on a US layout, or 0 if unavailable.
 	};
 
 	enum class EMouseButton : uint8
