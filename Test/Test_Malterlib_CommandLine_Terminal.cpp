@@ -111,9 +111,9 @@ namespace NMib::NCommandLine
 			DMibExpect(pMergeOverflow != nullptr, ==, true);
 			DMibExpect(pMergeOverflow ? *pMergeOverflow : CStr(), ==, CStr("\u0301"));
 
-			// The two-cell width keeps the base and combining codepoint within the same line.
+			// The base fills the only available cell. Its combining mark must still reach the overflow string.
 			CTerminalSurface Changed(Surface);
-			Options.m_DestinationArea = CTerminalArea{{1, 0}, {2, 1}};
+			Options.m_DestinationArea = CTerminalArea{{1, 0}, {1, 1}};
 			Changed.f_Text("e\u0300", Options); // U+0300 combining grave
 
 			DMibExpect(Changed.f_GetChixel({1, 0}) == Surface.f_GetChixel({1, 0}), ==, true);

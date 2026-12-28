@@ -152,6 +152,29 @@ namespace NMib::NCommandLine
 
 			// Combining characters attach to the preceding cell and do not add to the width
 			DMibExpect(AnsiEncoding.f_LineBreak("xe\u0301y", 10), ==, (NContainer::TCVector<CAnsiEncoding::CLine>{{"xe\u0301y", 3}}));
+
+			DMibExpect(AnsiEncoding.f_LineBreak("e\u0301", 1, CAnsiEncoding::EWordWrap_None), ==, (NContainer::TCVector<CAnsiEncoding::CLine>{{"e\u0301", 1}}));
+			DMibExpect
+				(
+					AnsiEncoding.f_LineBreak("e\u0301a\u0308\u0301b", 1, CAnsiEncoding::EWordWrap_Character)
+					, ==
+					, (NContainer::TCVector<CAnsiEncoding::CLine>{{"e\u0301", 1}, {"a\u0308\u0301", 1}, {"b", 1}})
+				)
+			;
+			DMibExpect(AnsiEncoding.f_LineBreak("e\u0301\nx", 10), ==, (NContainer::TCVector<CAnsiEncoding::CLine>{{"e\u0301", 1}, {"x", 1}}));
+
+			for (auto WordWrap : {CAnsiEncoding::EWordWrap_Character, CAnsiEncoding::EWordWrap_Word, CAnsiEncoding::EWordWrap_Ellipsis, CAnsiEncoding::EWordWrap_CharacterEllipsis})
+			{
+				DMibTestPath("Full Line {}"_f << umint(WordWrap));
+
+				DMibExpect(AnsiEncoding.f_LineBreak("abe\u0301\nx", 3, WordWrap), ==, (NContainer::TCVector<CAnsiEncoding::CLine>{{"abe\u0301", 3}, {"x", 1}}));
+			}
+
+			DMibExpect(AnsiEncoding.f_LineBreak("a\nbc", 1, CAnsiEncoding::EWordWrap_Ellipsis), ==, (NContainer::TCVector<CAnsiEncoding::CLine>{{"a", 1}, {"…", 1}}));
+
+			DMibExpect(AnsiEncoding.f_LineBreak("a  \u0301b", 3, CAnsiEncoding::EWordWrap_Word), ==, (NContainer::TCVector<CAnsiEncoding::CLine>{{"a", 1}, {" \u0301b", 2}}));
+			DMibExpect(AnsiEncoding.f_LineBreak("\u0301x", 1, CAnsiEncoding::EWordWrap_None), ==, (NContainer::TCVector<CAnsiEncoding::CLine>{{"\u0301x", 1}}));
+
 			DMibExpect
 				(
 					AnsiEncoding.f_LineBreak("\n\nTest Testing TestTestTestTest 22\n", 10, CAnsiEncoding::EWordWrap_Word)

@@ -923,6 +923,21 @@ namespace NMib::NCommandLine
 			;
 		}
 
+		// Stop before a space that carries a combining mark. Skipping the space would leave the mark without a base.
+		void fg_SkipPlainWhiteSpace(uch8 const * &o_pParse)
+		{
+			while (*o_pParse && fg_CharIsWhiteSpaceNoLines(fg_PeekUTF8Char(o_pParse)))
+			{
+				uch8 const *pNext = o_pParse;
+				fg_DecodeUTF8Char(pNext);
+
+				if (*pNext && fg_CharIsCombining(fg_PeekUTF8Char(pNext)))
+					break;
+
+				o_pParse = pNext;
+			}
+		}
+
 		// Second phase: the wrap state machine over the stripped UTF-8 bytes. Lines are reported
 		// front to back through _fOutputLine(pStart, nBytes, DisplayLen, bLeadingEllipsis), and
 		// _fAppendEllipsis(WidthDelta) appends a trailing "…" to the most recently output line.
@@ -966,27 +981,31 @@ namespace NMib::NCommandLine
 					pLastWord = nullptr;
 					bOnlyWhitespaceAfterNewLine = true;
 					Len = 0;
+					pLastDisplayPoint = pParse;
+					LastDisplayPointLen = 0;
 					continue;
 				}
 				else
 				{
 					bLastWasNewLine = false;
-					if (!fg_CharIsWhiteSpaceNoLines(Char))
+					if (!fg_CharIsWhiteSpaceNoLines(Char) && !fg_CharIsCombining(Char))
 						bOnlyWhitespaceAfterNewLine = false;
 				}
 
-				++Len;
-				while (fg_CharIsCombining(Char))
+				// Wrap after any marks recognized by fg_CharIsCombining so a break cannot separate them from their base.
+				if (!fg_CharIsCombining(Char))
+					++Len;
+
+				while (*pParse && fg_CharIsCombining(fg_PeekUTF8Char(pParse)))
 				{
-					if (!*pParse)
-					{
-						Char = 0;
-						break;
-					}
-					Char = fg_DecodeUTF8Char(pParse);
+					fg_DecodeUTF8Char(pParse);
+
+					// A space carrying a mark counts as visible text when deciding where indentation ends.
+					if (!fg_CharIsCombining(Char))
+						bOnlyWhitespaceAfterNewLine = false;
 				}
 
-				if (Len == MaxLen && *pParse)
+				if (Len == MaxLen && *pParse && !fg_CharIsNewLine(*pParse))
 				{
 					if ((_WordWrap == CAnsiEncoding::EWordWrap_Word || _WordWrap == CAnsiEncoding::EWordWrap_WordEllipsis) && pLastWord)
 					{
@@ -1000,8 +1019,7 @@ namespace NMib::NCommandLine
 							fOutputLine(pParseStart, pParse - pParseStart, Len);
 							pParseStart = pParse;
 						}
-						while (fg_CharIsWhiteSpaceNoLines(fg_PeekUTF8Char(pParseStart)))
-							fg_DecodeUTF8Char(pParseStart);
+						fg_SkipPlainWhiteSpace(pParseStart);
 						pParse = pParseStart;
 					}
 					else
@@ -1018,8 +1036,7 @@ namespace NMib::NCommandLine
 							else
 							{
 								pParse = pLastDisplayPoint;
-								while (fg_CharIsWhiteSpaceNoLines(fg_PeekUTF8Char(pParse)))
-									fg_DecodeUTF8Char(pParse);
+								fg_SkipPlainWhiteSpace(pParse);
 								pParseStart = pParse;
 							}
 						}
