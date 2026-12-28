@@ -40,7 +40,7 @@ namespace NMib::NCommandLine
 
 		void fp_Parse(NStr::CStr const &_Input);
 		void fp_EmitKey(CKeyEvent &&_KeyEvent);
-		void fp_EmitControl(ch8 _Char);
+		void fp_EmitControl(ch8 _Char, EKeyModifier _Modifiers);
 		void fp_EmitLegacyAlt(ch32 _Character);
 		ESequenceParse fp_ParseCsi(ch8 const * &o_pParse, ch8 const *_pEnd);
 		bool fp_ParsePaste(ch8 const * &o_pParse, ch8 const *_pEnd);

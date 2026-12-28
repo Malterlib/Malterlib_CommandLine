@@ -47,12 +47,113 @@ namespace NMib::NCommandLine
 			return ch32(*Value);
 		}
 
-		EKeyModifier fg_DecodeModifiers(int32 _Param)
+		// Zero identifies text without a physical key. Other control codes are valid only for keys named in EKey.
+		NStorage::TCOptional<ch32> fg_ParseKey(CStrPtr const &_Field)
 		{
-			if (_Param < 1)
+			NStorage::TCOptional<ch32> Key = fg_ParseKeyCode(_Field);
+			if (!Key)
+				return {};
+
+			switch (*Key)
+			{
+			case ch32(EKey::mc_None):
+			case ch32(EKey::mc_Tab):
+			case ch32(EKey::mc_Enter):
+			case ch32(EKey::mc_Escape):
+			case ch32(EKey::mc_Backspace):
+				return Key;
+			}
+
+			if (*Key < 0x20 || (*Key >= 0x80 && *Key <= 0x9F))
+				return {};
+
+			return Key;
+		}
+
+		// An empty first parameter in a sequence such as CSI ; 5 A stands for 1.
+		bool fg_IsKeyPrefix(CStrPtr const &_Field)
+		{
+			if (_Field.f_IsEmpty())
+				return true;
+
+			NStorage::TCOptional<int32> Value = fg_ParseDecimalField(_Field);
+
+			return Value && *Value == 1;
+		}
+
+		bool fg_IsControlCharacter(ch32 _Character)
+		{
+			return _Character < 0x20 || (_Character >= 0x7F && _Character <= 0x9F);
+		}
+
+		// Plain text in the range from Insert through ISO_LEVEL5_SHIFT would collide with functional keys.
+		// Other private-use characters can keep their scan codes.
+		bool fg_TypesText(ch32 _Character)
+		{
+			return !fg_IsControlCharacter(_Character) && (_Character < ch32(EKey::mc_Insert) || _Character > 57454);
+		}
+
+		// When inferring text from a key report, reserve the entire BMP private-use area for functional keys.
+		bool fg_IsFunctionalKeyCode(ch32 _Code)
+		{
+			return _Code >= 0xE000 && _Code <= 0xF8FF;
+		}
+
+		// This check applies only to inferred text. A terminal-specific key code outside U+E000–U+F8FF can pass as a character.
+		bool fg_KeyTypesItsCode(ch32 _ScanCode, EKeyModifier _Modifiers)
+		{
+			constexpr EKeyModifier c_ChordModifiers = EKeyModifier::mc_Ctrl | EKeyModifier::mc_Alt | EKeyModifier::mc_Super | EKeyModifier::mc_Hyper | EKeyModifier::mc_Meta;
+
+			return !fg_IsControlCharacter(_ScanCode) && !fg_IsFunctionalKeyCode(_ScanCode) && !fg_IsSet(_Modifiers, c_ChordModifiers);
+		}
+
+		// The protocol sends the eight-bit modifier mask plus one. An empty field means no modifiers.
+		NStorage::TCOptional<EKeyModifier> fg_ParseModifiers(CStrPtr const &_Field)
+		{
+			constexpr int32 c_MaxValue = 256;
+
+			if (_Field.f_IsEmpty())
 				return EKeyModifier::mc_None;
 
-			return EKeyModifier(uint8(_Param - 1));
+			NStorage::TCOptional<int32> Value = fg_ParseDecimalField(_Field);
+			if (!Value || *Value < 1 || *Value > c_MaxValue)
+				return {};
+
+			return EKeyModifier(uint8(*Value - 1));
+		}
+
+		// xterm's Meta and Mintty's Windows key both use bit 0x08. Report both as Meta.
+		// Mintty uses the next two bits for Super and Hyper.
+		NStorage::TCOptional<EKeyModifier> fg_ParseXtermModifiers(CStrPtr const &_Field)
+		{
+			NStorage::TCOptional<EKeyModifier> Modifiers = fg_ParseModifiers(_Field);
+			if (!Modifiers || uint8(*Modifiers) > 0x3F)
+				return {};
+
+			uint8 Mask = uint8(*Modifiers);
+			EKeyModifier Result = EKeyModifier(Mask & 0x07);
+
+			if (Mask & 0x08)
+				Result |= EKeyModifier::mc_Meta;
+			if (Mask & 0x10)
+				Result |= EKeyModifier::mc_Super;
+			if (Mask & 0x20)
+				Result |= EKeyModifier::mc_Hyper;
+
+			return Result;
+		}
+
+		// Infer the byte count from the lead bits only. A length of one also covers invalid lead bytes.
+		umint fg_UTF8SequenceLen(uch8 _Lead)
+		{
+			if ((_Lead & uch8(0xE0)) == uch8(0xC0))
+				return 2;
+			else if ((_Lead & uch8(0xF0)) == uch8(0xE0))
+				return 3;
+			else if ((_Lead & uch8(0xF8)) == uch8(0xF0))
+				return 4;
+
+			return 1;
 		}
 
 		ch32 fg_TildeKeyCode(int32 _Number)
@@ -211,7 +312,8 @@ namespace NMib::NCommandLine
 			mp_Options.m_fOnKeyEvent(fg_Move(_KeyEvent));
 	}
 
-	void CAnsiEncodingParseInput::fp_EmitControl(ch8 _Char)
+	// Preserve modifiers implied by the control byte when an ESC prefix adds Alt.
+	void CAnsiEncodingParseInput::fp_EmitControl(ch8 _Char, EKeyModifier _Modifiers)
 	{
 		CKeyEvent Event;
 
@@ -220,11 +322,13 @@ namespace NMib::NCommandLine
 		case 0x00:
 			Event.m_ScanCode = ch32(EKey::mc_Space);
 			Event.m_Modifiers = EKeyModifier::mc_Ctrl;
+
 			break;
 
 		case 0x08:
 			Event.m_ScanCode = ch32(EKey::mc_Backspace);
 			Event.m_Modifiers = EKeyModifier::mc_Ctrl;
+
 			break;
 
 		case 0x09: Event.m_ScanCode = ch32(EKey::mc_Tab); break;
@@ -232,6 +336,7 @@ namespace NMib::NCommandLine
 		case 0x0A:
 		case 0x0D:
 			Event.m_ScanCode = ch32(EKey::mc_Enter);
+
 			break;
 
 		case 0x7F: Event.m_ScanCode = ch32(EKey::mc_Backspace); break;
@@ -253,8 +358,11 @@ namespace NMib::NCommandLine
 				Event.m_ScanCode = ch32(uch8(_Char));
 				Event.m_Modifiers = EKeyModifier::mc_Ctrl;
 			}
+
 			break;
 		}
+
+		Event.m_Modifiers |= _Modifiers;
 
 		fp_EmitKey(fg_Move(Event));
 	}
@@ -264,16 +372,30 @@ namespace NMib::NCommandLine
 		// SGR mouse report: CSI < Btn ; X ; Y M (press/move) or m (release)
 		CStrPtr Params[3];
 		umint nParams = fg_SplitPieces(CStrPtr(_Params.f_GetStr() + 1, _Params.f_GetLen() - 1), ';', Params);
-		if (nParams < 3)
+		if (nParams != 3)
 			return;
 
-		int32 ButtonBits = Params[0].f_ToInt(0);
-		int32 CellX = Params[1].f_ToInt(1) - 1;
-		int32 CellY = Params[2].f_ToInt(1) - 1;
+		NStorage::TCOptional<int32> Button = fg_ParseDecimalField(Params[0]);
+		NStorage::TCOptional<int32> CellX = fg_ParseDecimalField(Params[1]);
+		NStorage::TCOptional<int32> CellY = fg_ParseDecimalField(Params[2]);
+
+		// SGR coordinates start at 1. Button codes from 128 identify extra buttons that EMouseButton cannot represent.
+		if (!Button || !CellX || !CellY || *Button >= 128 || *CellX < 1 || *CellY < 1)
+			return;
+
+		int32 ButtonBits = *Button;
+
+		// Motion (0x20), wheel (0x40) and release ('m') are mutually exclusive.
+		if (((ButtonBits & 0x60) && _Final == 'm') || (ButtonBits & 0x60) == 0x60)
+			return;
+
+		// Outside wheel reports, button code 3 means no button is held and requires the motion bit (0x20).
+		if ((ButtonBits & 0x63) == 0x03)
+			return;
 
 		CTerminalMouseEvent Event;
-		Event.m_CoordX = CellX;
-		Event.m_CoordY = CellY;
+		Event.m_CoordX = *CellX - 1;
+		Event.m_CoordY = *CellY - 1;
 
 		if (ButtonBits & 0x04)
 			Event.m_Modifiers |= EKeyModifier::mc_Shift;
@@ -338,9 +460,10 @@ namespace NMib::NCommandLine
 			// Reply to the comprehensive keyboard support query: CSI ? flags u
 			if (_Final == 'u' && mp_Options.m_fOnComprehensiveKeySupport)
 			{
-				CStrPtr Flags(_Params.f_GetStr() + 1, _Params.f_GetLen() - 1);
+				NStorage::TCOptional<int32> Flags = fg_ParseDecimalField(CStrPtr(_Params.f_GetStr() + 1, _Params.f_GetLen() - 1));
 
-				mp_Options.m_fOnComprehensiveKeySupport(uint8(Flags.f_ToInt(0)));
+				if (Flags && *Flags <= TCLimitsInt<uint8>::mc_Max)
+					mp_Options.m_fOnComprehensiveKeySupport(uint8(*Flags));
 			}
 
 			return;
@@ -349,57 +472,155 @@ namespace NMib::NCommandLine
 		constexpr umint c_MaxParams = 8;
 		CStrPtr Params[c_MaxParams];
 		umint nParams = fg_SplitPieces(_Params, ';', Params);
-		auto fGetParam = [&](umint _iParam, int32 _Default) -> int32
-			{
-				if (_iParam >= nParams || _iParam >= c_MaxParams)
-					return _Default;
 
-				return Params[_iParam].f_ToInt(_Default, ":");
-			}
-		;
-
-		// The modifiers[:event] field also applies to legacy final-letter key forms.
-		auto fDecodeEventType = [&](CKeyEvent &_Event)
+		// The modifiers[:event] field also applies to keys with a letter as the final byte.
+		auto fDecodeModifiers = [&](CKeyEvent &o_Event) -> bool
 			{
 				if (nParams < 2)
-					return;
+					return true;
 
 				CStrPtr ModifierParts[2];
 				umint nModifierParts = fg_SplitPieces(Params[1], ':', ModifierParts);
+
+				NStorage::TCOptional<EKeyModifier> Modifiers = fg_ParseModifiers(ModifierParts[0]);
+				if (nModifierParts > 2 || !Modifiers)
+					return false;
+
+				// An explicit event type requires an explicit modifier value, even for an unmodified key.
+				if (nModifierParts == 2 && ModifierParts[0].f_IsEmpty())
+					return false;
+
+				o_Event.m_Modifiers = *Modifiers;
+
 				if (nModifierParts < 2)
-					return;
+					return true;
 
-				switch (ModifierParts[1].f_ToInt(1))
-				{
-				case 2: _Event.m_EventType = EKeyEventType::mc_Repeat; break;
+				NStorage::TCOptional<int32> EventType = fg_ParseDecimalField(ModifierParts[1]);
+				if (!EventType || *EventType < 1 || *EventType > 3)
+					return false;
 
-				case 3: _Event.m_EventType = EKeyEventType::mc_Release; break;
+				if (*EventType == 2)
+					o_Event.m_EventType = EKeyEventType::mc_Repeat;
+				else if (*EventType == 3)
+					o_Event.m_EventType = EKeyEventType::mc_Release;
 
-				default: break;
-				}
+				return true;
 			}
 		;
+
+		// An invalid handling report ID suppresses the reply request but leaves the key event intact.
+		auto fDecodeReportID = [&](CKeyEvent &o_Event)
+			{
+				if (nParams < 4)
+					return;
+
+				NStorage::TCOptional<int32> ReportID = fg_ParseDecimalField(Params[3]);
+				if (ReportID && *ReportID <= TCLimitsInt<uint16>::mc_Max)
+					o_Event.m_HandlingReportID = uint16(*ReportID);
+			}
+		;
+
+		// Each entry in a nonempty text field must be a decimal Unicode scalar value, even on release.
+		// An invalid entry rejects the event. Control characters are valid scalars but contribute no text.
+		auto fDecodeText = [&](CKeyEvent &o_Event) -> bool
+			{
+				if (nParams < 3 || Params[2].f_IsEmpty())
+					return true;
+
+				ch8 const *pPos = Params[2].f_GetStr();
+				ch8 const *pEnd = pPos + Params[2].f_GetLen();
+				for (;;)
+				{
+					ch8 const *pSeparator = pPos;
+					while (pSeparator < pEnd && *pSeparator != ':')
+						++pSeparator;
+
+					NStorage::TCOptional<ch32> TextCode = fg_ParseKeyCode(CStrPtr(pPos, pSeparator - pPos));
+					if (!TextCode)
+						return false;
+
+					if (!fg_IsControlCharacter(*TextCode) && o_Event.m_EventType != EKeyEventType::mc_Release)
+						o_Event.m_Text += fg_CharToString(*TextCode);
+
+					if (pSeparator == pEnd)
+						break;
+
+					pPos = pSeparator + 1;
+				}
+
+				return true;
+			}
+		;
+
+		// Modifiers, text and the handling report ID can also follow the first parameter of a key sequence ending in a letter or tilde.
+		auto fDecodeFields = [&](CKeyEvent &o_Event) -> bool
+			{
+				if (nParams > 4 || !fDecodeModifiers(o_Event) || !fDecodeText(o_Event))
+					return false;
+
+				fDecodeReportID(o_Event);
+
+				return true;
+			}
+		;
+
+		auto fEmitXtermKey = [&](ch32 _ScanCode, CStrPtr const &_Modifiers)
+			{
+				NStorage::TCOptional<EKeyModifier> Modifiers = fg_ParseXtermModifiers(_Modifiers);
+				if (!Modifiers)
+					return;
+
+				CKeyEvent Event;
+				Event.m_ScanCode = _ScanCode;
+				Event.m_Modifiers = *Modifiers;
+
+				if (fg_KeyTypesItsCode(_ScanCode, *Modifiers))
+					Event.m_Text = fg_CharToString(_ScanCode);
+
+				fp_EmitKey(fg_Move(Event));
+			}
+		;
+
+		// xterm prefixes the parameter list with '>' when modifyCursorKeys or modifyFunctionKeys is 3.
+		bool bXtermPrivate = Params[0].f_StartsWith(">") && (_Final == '~' || fg_LetterKeyCode(_Final));
+		if (bXtermPrivate)
+		{
+			Params[0] = CStrPtr(Params[0].f_GetStr() + 1, Params[0].f_GetLen() - 1);
+
+			if (nParams != 2 || Params[0].f_IsEmpty() || Params[1].f_IsEmpty())
+				return;
+		}
 
 		switch (_Final)
 		{
 		case 'u':
 			{
+				// xterm and Mintty can send 8 or 127 for modified Backspace. Only 8 distinguishes this form from kitty Backspace (127).
+				NStorage::TCOptional<int32> Code = fg_ParseDecimalField(Params[0]);
+				if (Code && *Code == 8 && nParams == 2 && !Params[1].f_IsEmpty())
+				{
+					fEmitXtermKey(ch32(EKey::mc_Backspace), Params[1]);
+
+					break;
+				}
+
 				// CSI unicode[:shifted[:base]] ; modifiers[:event] ; text [; report-id] u
 				CStrPtr KeyParts[3];
 				umint nKeyParts = fg_SplitPieces(Params[0], ':', KeyParts);
 
-				NStorage::TCOptional<ch32> Key = fg_ParseKeyCode(KeyParts[0]);
-				if (!Key)
+				NStorage::TCOptional<ch32> Key = fg_ParseKey(KeyParts[0]);
+				if (!Key || nKeyParts > 3)
 					return;
 
 				CKeyEvent Event;
 				Event.m_ScanCode = *Key;
-				Event.m_Modifiers = fg_DecodeModifiers(fGetParam(1, 1));
-				Event.m_HandlingReportID = uint16(fGetParam(3, 0));
+
+				if (!fDecodeFields(Event))
+					return;
 
 				if (nKeyParts == 3)
 				{
-					if (NStorage::TCOptional<ch32> BaseLayoutKey = fg_ParseKeyCode(KeyParts[2]))
+					if (NStorage::TCOptional<ch32> BaseLayoutKey = fg_ParseKey(KeyParts[2]))
 						Event.m_BaseLayoutKey = *BaseLayoutKey;
 				}
 
@@ -410,50 +631,41 @@ namespace NMib::NCommandLine
 					Event.m_ScanCode = Offset < 10 ? ch32(EKey::mc_Insert) + Offset : ch32(EKey::mc_F1) + (Offset - 10);
 				}
 
-				fDecodeEventType(Event);
-
-				// An empty text field before a report id counts as absent; text must be synthesized.
-				if (nParams >= 3 && !Params[2].f_IsEmpty())
-				{
-					ch8 const *pPos = Params[2].f_GetStr();
-					ch8 const *pEnd = pPos + Params[2].f_GetLen();
-					for (;;)
-					{
-						ch8 const *pSeparator = pPos;
-						while (pSeparator < pEnd && *pSeparator != ':')
-							++pSeparator;
-
-						Event.m_Text += fg_CharToString(ch32(CStrPtr(pPos, pSeparator - pPos).f_ToInt(0)));
-
-						if (pSeparator == pEnd)
-							break;
-
-						pPos = pSeparator + 1;
-					}
-				}
-				else if
-				(
-					Event.m_EventType != EKeyEventType::mc_Release
-					&& Event.m_ScanCode >= 0x20
-					&& Event.m_ScanCode != ch32(EKey::mc_Backspace)
-					&& (Event.m_ScanCode < 57344 || Event.m_ScanCode > 63743) // Kitty functional key range
-					&& !fg_IsSet(Event.m_Modifiers, (EKeyModifier::mc_Ctrl | EKeyModifier::mc_Alt | EKeyModifier::mc_Super | EKeyModifier::mc_Hyper | EKeyModifier::mc_Meta))
-				)
+				// An empty text field before a report ID still allows the parser to infer text.
+				bool bHasTextField = nParams >= 3 && !Params[2].f_IsEmpty();
+				if (!bHasTextField && Event.m_EventType != EKeyEventType::mc_Release && fg_KeyTypesItsCode(Event.m_ScanCode, Event.m_Modifiers))
 				{
 					// Infer no text for Alt shortcuts. Composed characters such as those entered with Option arrive with explicit text.
-					// Prefer the reported shifted codepoint for shifted strokes.
+					// Use a valid shifted character as supplied. The Caps Lock fallback covers ASCII letters and part of Latin-1.
 					ch32 TextCode = Event.m_ScanCode;
+					bool bReportedText = false;
 					if (fg_IsSet(Event.m_Modifiers, EKeyModifier::mc_Shift))
 					{
-						if (nKeyParts >= 2 && !KeyParts[1].f_IsEmpty())
-							TextCode = ch32(KeyParts[1].f_ToInt(0));
-						else if (TextCode >= 'a' && TextCode <= 'z')
-							TextCode = TextCode - 'a' + 'A';
+						NStorage::TCOptional<ch32> ShiftedKey;
+						if (nKeyParts >= 2)
+							ShiftedKey = fg_ParseKeyCode(KeyParts[1]);
+
+						if (ShiftedKey && !fg_IsControlCharacter(*ShiftedKey) && !fg_IsFunctionalKeyCode(*ShiftedKey))
+						{
+							TextCode = *ShiftedKey;
+							bReportedText = true;
+						}
+						else
+							TextCode = fg_CharUpperCase(TextCode);
 					}
-					Event.m_Text = fg_CharToString(TextCode);
+
+					if (!bReportedText && fg_IsSet(Event.m_Modifiers, EKeyModifier::mc_CapsLock))
+					{
+						ch32 UpperCase = fg_CharUpperCase(TextCode);
+						TextCode = TextCode == UpperCase ? fg_CharLowerCase(TextCode) : UpperCase;
+					}
+
+					if (!fg_IsControlCharacter(TextCode))
+						Event.m_Text = fg_CharToString(TextCode);
 				}
 
-				fp_EmitKey(fg_Move(Event));
+				if (Event.m_ScanCode != ch32(EKey::mc_None) || !Event.m_Text.f_IsEmpty())
+					fp_EmitKey(fg_Move(Event));
 
 				break;
 			}
@@ -467,17 +679,39 @@ namespace NMib::NCommandLine
 					break;
 				}
 
-				ch32 ScanCode = fg_TildeKeyCode(fGetParam(0, 0));
+				NStorage::TCOptional<int32> Number = fg_ParseDecimalField(Params[0]);
+
+				// The default xterm modifyOtherKeys form is CSI 27 ; modifiers ; character ~.
+				// Use the reported character directly without applying Shift or Caps Lock. Both 8 and 127 represent Backspace.
+				if (Number && *Number == 27 && nParams == 3)
+				{
+					NStorage::TCOptional<int32> Code = fg_ParseDecimalField(Params[2]);
+					NStorage::TCOptional<ch32> Key = fg_ParseKey(Params[2]);
+					if (Code && *Code == 8)
+						Key = ch32(EKey::mc_Backspace);
+
+					if (Key && *Key != ch32(EKey::mc_None) && !Params[1].f_IsEmpty())
+						fEmitXtermKey(*Key, Params[1]);
+
+					break;
+				}
+
+				ch32 ScanCode = Number ? fg_TildeKeyCode(*Number) : 0;
 				if (!ScanCode)
 					break;
 
+				if (bXtermPrivate)
+				{
+					fEmitXtermKey(ScanCode, Params[1]);
+
+					break;
+				}
+
 				CKeyEvent Event;
 				Event.m_ScanCode = ScanCode;
-				Event.m_Modifiers = fg_DecodeModifiers(fGetParam(1, 1));
 
-				fDecodeEventType(Event);
-
-				fp_EmitKey(fg_Move(Event));
+				if (fDecodeFields(Event))
+					fp_EmitKey(fg_Move(Event));
 
 				break;
 			}
@@ -527,9 +761,11 @@ namespace NMib::NCommandLine
 			{
 				CKeyEvent Event;
 				Event.m_ScanCode = ch32(EKey::mc_Tab);
-				Event.m_Modifiers = fg_DecodeModifiers(fGetParam(1, 1)) | EKeyModifier::mc_Shift;
 
-				fDecodeEventType(Event);
+				if (!fg_IsKeyPrefix(Params[0]) || !fDecodeFields(Event))
+					break;
+
+				Event.m_Modifiers |= EKeyModifier::mc_Shift;
 
 				fp_EmitKey(fg_Move(Event));
 
@@ -546,13 +782,31 @@ namespace NMib::NCommandLine
 					break;
 				}
 
+				// Both F3 and cursor position reports end in 'R'. Requiring the default key prefix excludes
+				// reports for rows other than 1. A report for row 1 can still look like F3.
+				if (nParams >= 2 && !fg_IsKeyPrefix(Params[0]))
+					break;
+
+				if (bXtermPrivate)
+				{
+					fEmitXtermKey(ScanCode, Params[1]);
+
+					break;
+				}
+
+				// With modifyCursorKeys set to 0, xterm sends just the modifier parameter.
+				if (nParams == 1)
+				{
+					fEmitXtermKey(ScanCode, Params[0]);
+
+					break;
+				}
+
 				CKeyEvent Event;
 				Event.m_ScanCode = ScanCode;
-				Event.m_Modifiers = fg_DecodeModifiers(fGetParam(1, 1));
 
-				fDecodeEventType(Event);
-
-				fp_EmitKey(fg_Move(Event));
+				if (fDecodeFields(Event))
+					fp_EmitKey(fg_Move(Event));
 
 				break;
 			}
@@ -562,6 +816,16 @@ namespace NMib::NCommandLine
 	// Legacy Alt shortcuts carry no text for the caller to insert.
 	void CAnsiEncodingParseInput::fp_EmitLegacyAlt(ch32 _Character)
 	{
+		if (_Character < 0x20 || _Character == 0x7F)
+		{
+			fp_EmitControl(ch8(_Character), EKeyModifier::mc_Alt);
+
+			return;
+		}
+
+		if (!fg_TypesText(_Character))
+			return;
+
 		CKeyEvent Event;
 		Event.m_ScanCode = _Character;
 		Event.m_Modifiers = EKeyModifier::mc_Alt;
@@ -808,17 +1072,15 @@ namespace NMib::NCommandLine
 							break;
 						}
 
-						// The last parameter encodes the eight modifier bits plus one. Some terminals prefix it with 1 and a semicolon.
-						constexpr int32 c_MaxModifiers = 256;
-
+						// SS3 accepts a modifier alone or after an explicit 1, as in ESC O 5 P and ESC O 1 ; 5 P.
 						CStrPtr Pieces[2];
 						umint nPieces = fg_SplitPieces(Params, ';', Pieces);
 
-						NStorage::TCOptional<int32> Modifiers;
-						if (nPieces <= 2)
-							Modifiers = fg_ParseDecimalField(Pieces[nPieces - 1]);
+						NStorage::TCOptional<EKeyModifier> Modifiers;
+						if (nPieces == 1 || (nPieces == 2 && !Pieces[0].f_IsEmpty() && !Pieces[1].f_IsEmpty() && fg_IsKeyPrefix(Pieces[0])))
+							Modifiers = fg_ParseXtermModifiers(Pieces[nPieces - 1]);
 
-						if (nPieces > 2 || (!Pieces[nPieces - 1].f_IsEmpty() && !Modifiers) || (Modifiers && *Modifiers > c_MaxModifiers))
+						if (!Modifiers)
 						{
 							pParse = pSequence;
 
@@ -827,7 +1089,7 @@ namespace NMib::NCommandLine
 
 						CKeyEvent Event;
 						Event.m_ScanCode = Key.m_ScanCode;
-						Event.m_Modifiers = (Modifiers ? fg_DecodeModifiers(*Modifiers) : EKeyModifier::mc_None) | Key.m_Modifiers;
+						Event.m_Modifiers = *Modifiers | Key.m_Modifiers;
 
 						constexpr EKeyModifier c_ChordModifiers = EKeyModifier::mc_Ctrl | EKeyModifier::mc_Alt | EKeyModifier::mc_Super | EKeyModifier::mc_Hyper | EKeyModifier::mc_Meta;
 						if (Key.m_Final == ESS3Final::mc_Printable && !fg_IsSet(Event.m_Modifiers, c_ChordModifiers))
@@ -846,14 +1108,15 @@ namespace NMib::NCommandLine
 				case '^': // PM
 				case '_': // APC
 					{
-						// Treat BEL or ST (ESC followed by a backslash) as the terminator. Any other ESC can start a new sequence.
+						// ST (ESC followed by a backslash) ends every string type. Only OSC also accepts BEL.
+						// Any other ESC can start the next sequence.
 						ch8 Introducer = *pSequence;
 						++pSequence;
 
 						ESequenceParse Result = ESequenceParse::mc_Incomplete;
 						while (pSequence < pEnd)
 						{
-							if (*pSequence == '\x07')
+							if (*pSequence == '\x07' && Introducer == ']')
 							{
 								++pSequence;
 								Result = ESequenceParse::mc_Complete;
@@ -916,32 +1179,29 @@ namespace NMib::NCommandLine
 				default:
 					{
 						// ESC prefixed printable: legacy Alt+key, which may be a multibyte UTF-8 codepoint
-						umint SequenceLen = 1;
 						uch8 Lead = uch8(*pSequence);
-						if ((Lead & uch8(0xE0)) == uch8(0xC0))
-							SequenceLen = 2;
-						else if ((Lead & uch8(0xF0)) == uch8(0xE0))
-							SequenceLen = 3;
-						else if ((Lead & uch8(0xF8)) == uch8(0xF0))
-							SequenceLen = 4;
+						umint SequenceLen = fg_UTF8SequenceLen(Lead);
 
-						// If UTF-8 breaks off, use the lead byte as Latin-1 for Alt and discard only its continuation bytes.
-						// The byte that interrupted it may start another key.
+						// Allow Latin-1 after ESC only for an isolated byte. A continuation byte rules out that fallback
+						// even when the UTF-8 sequence never completes.
 						umint nContinuation = 0;
 						while (nContinuation + 1 < SequenceLen && pSequence + nContinuation + 1 < pEnd && (uch8(pSequence[nContinuation + 1]) & uch8(0xC0)) == uch8(0x80))
 							++nContinuation;
 
+						bool bLoneByte = pSequence + 1 >= pEnd || (uch8(pSequence[1]) & uch8(0xC0)) != uch8(0x80);
+
 						if (nContinuation + 1 < SequenceLen && pSequence + nContinuation + 1 < pEnd)
 						{
-							fp_EmitLegacyAlt(ch32(Lead));
+							if (bLoneByte)
+								fp_EmitLegacyAlt(ch32(Lead));
+
 							pParse = pSequence + nContinuation + 1;
 
 							break;
 						}
 
-						if (umint(pEnd - pSequence) < SequenceLen)
+						if (umint(pEnd - pSequence) < SequenceLen || (Lead >= 0x80 && pSequence + 1 >= pEnd))
 						{
-							// Incomplete: keep from ESC and wait for more input
 							mp_InputBuffer = mp_InputBuffer.f_Extract(pParse - pStartParse);
 
 							return;
@@ -954,7 +1214,9 @@ namespace NMib::NCommandLine
 								Character = *iSequence;
 						}
 
-						fp_EmitLegacyAlt(Character);
+						// The iterator can decode an overlong sequence as a control key. Validate before emitting the event.
+						if (SequenceLen == 1 ? Lead < 0x80 || bLoneByte : fg_IsValidUTF8(pSequence, SequenceLen))
+							fp_EmitLegacyAlt(Character);
 
 						pSequence += SequenceLen;
 						pParse = pSequence;
@@ -970,7 +1232,7 @@ namespace NMib::NCommandLine
 
 			if (uch8(Char) < 0x20 || Char == 0x7F)
 			{
-				fp_EmitControl(Char);
+				fp_EmitControl(Char, EKeyModifier::mc_None);
 
 				++pParse;
 				pFinishedParse = pParse;
@@ -991,27 +1253,34 @@ namespace NMib::NCommandLine
 				while (pLead > pRunStart && (uch8(*pLead) & uch8(0xC0)) == uch8(0x80) && pParse - pLead < 4)
 					--pLead;
 
-				umint ExpectedLen = 0;
-				uch8 Lead = uch8(*pLead);
-				if ((Lead & uch8(0xE0)) == uch8(0xC0))
-					ExpectedLen = 2;
-				else if ((Lead & uch8(0xF0)) == uch8(0xE0))
-					ExpectedLen = 3;
-				else if ((Lead & uch8(0xF8)) == uch8(0xF0))
-					ExpectedLen = 4;
-
-				if (ExpectedLen > umint(pParse - pLead))
+				if (fg_UTF8SequenceLen(uch8(*pLead)) > umint(pParse - pLead))
 				{
 					pParse = pLead;
 					bIncompleteCodepoint = true;
 				}
 			}
 
-			for (auto iRun = fg_GetUnicodeIterator(pRunStart, umint(pParse - pRunStart)); iRun; ++iRun)
+			for (ch8 const *pCodepoint = pRunStart; pCodepoint < pParse;)
 			{
-				ch32 Codepoint = *iRun;
+				umint SequenceLen = fg_UTF8SequenceLen(uch8(*pCodepoint));
+
+				// The Unicode iterator accepts malformed input. Skip one invalid byte at a time to preserve the next key.
+				if (SequenceLen > umint(pParse - pCodepoint) || !fg_IsValidUTF8(pCodepoint, SequenceLen))
+				{
+					++pCodepoint;
+
+					continue;
+				}
+
+				ch32 Codepoint = *fg_GetUnicodeIterator(pCodepoint, SequenceLen);
+				pCodepoint += SequenceLen;
+
+				if (fg_IsControlCharacter(Codepoint))
+					continue;
+
+				// For literal UTF-8 in U+E004–U+E06E, omit the scan code so the character cannot trigger a key binding.
 				CKeyEvent Event;
-				Event.m_ScanCode = Codepoint;
+				Event.m_ScanCode = fg_TypesText(Codepoint) ? Codepoint : ch32(EKey::mc_None);
 				Event.m_Text = fg_CharToString(Codepoint);
 				fp_EmitKey(fg_Move(Event));
 			}
@@ -1036,8 +1305,8 @@ namespace NMib::NCommandLine
 	// At end of input, call repeatedly until false. Callbacks have the same restrictions as in f_AddInput.
 	// Outside a paste, the first call emits a lone ESC as Escape. On the second call, interpret an
 	// unfinished escape sequence as an Alt shortcut and parse the remaining input again.
-	// Use the byte after ESC as the Alt key's character, interpreting a UTF-8 lead byte as Latin-1
-	// and discarding any continuation bytes.
+	// The byte after ESC identifies the key. Treat an isolated non-ASCII byte as Latin-1
+	// except for C1 controls. Discard incomplete UTF-8 if a continuation byte has arrived.
 	// After mc_nPasteQuietFlushes calls without input, deliver an unterminated paste including any partial end marker.
 	bool CAnsiEncodingParseInput::f_Flush()
 	{
@@ -1087,7 +1356,8 @@ namespace NMib::NCommandLine
 		CStr Remaining = mp_InputBuffer.f_Extract(nResolved);
 		mp_InputBuffer.f_Clear();
 
-		fp_EmitLegacyAlt(AltCharacter);
+		if (nResolved == 2)
+			fp_EmitLegacyAlt(AltCharacter);
 
 		fp_Parse(Remaining);
 

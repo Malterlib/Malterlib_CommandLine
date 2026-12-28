@@ -21,6 +21,7 @@ namespace
 		TCVector<CTerminalMouseEvent> m_MouseEvents;
 		TCVector<uint8> m_SupportReplies;
 		TCVector<NStr::CStr> m_Pastes;
+		TCVector<umint> m_nKeysBeforePastes;
 	};
 
 	CCollectingParser::CCollectingParser()
@@ -43,6 +44,7 @@ namespace
 				, .m_fOnPaste = [this](NStr::CStr &&_Text)
 				{
 					m_Pastes.f_InsertLast(fg_Move(_Text));
+					m_nKeysBeforePastes.f_InsertLast(m_KeyEvents.f_GetLen());
 				}
 			}
 		)
@@ -230,14 +232,16 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 		{
 			DMibTestPath("Malformed Base Layout Key");
 
-			// An invalid base key leaves the primary key intact.
+			// The xterm exception for Backspace (8) does not apply to the base layout key.
 			Collector.m_KeyEvents.f_Clear();
-			Collector.m_Parser.f_AddInput("\x1B[1089::99?;5u\x1B[1089::1114112;5u\x1B[1089::99999999999999999999;5u");
 
-			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 3);
+			Collector.m_Parser.f_AddInput("\x1B[1089::99?;5u\x1B[1089::1114112;5u\x1B[1089::99999999999999999999;5u\x1B[1089::8;5u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 4);
 			DMibExpect(Collector.m_KeyEvents[0].m_BaseLayoutKey, ==, ch32(0));
 			DMibExpect(Collector.m_KeyEvents[1].m_BaseLayoutKey, ==, ch32(0));
 			DMibExpect(Collector.m_KeyEvents[2].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[3].m_BaseLayoutKey, ==, ch32(0));
 		}
 
 		{
@@ -254,6 +258,155 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Malformed Fields");
+
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[97;261u\x1B[97;0u\x1B[97;1:4u\x1B[97;1;65?u\x1B[5;261~\x1B[1;261A");
+
+			Collector.m_Parser.f_AddInput("\x1B[97;1:u\x1B[97;1;97;42;99u\x1B[97:65:97:1;2u\x1B[1;2;99;42;1A\x1B[1;2;99?A\x1B[99Z");
+			Collector.m_Parser.f_AddInput("\x1B[5;2;99;42;1~\x1B[5;2;99?~\x1B[1?A\x1B[:R\x1B[99A\x1B[97;:3u\x1BO;2P");
+			Collector.m_Parser.f_AddInput("\x1B[>A\x1B[>;2A\x1B[>1;A\x1B[>5~\x1B[>5;65~");
+
+			DMibExpect(Collector.m_KeyEvents.f_GetLen(), ==, 0);
+
+			Collector.m_Parser.f_AddInput("\x1B[97:33?;2u\x1B[97;1;10:98u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 2);
+			DMibExpect(Collector.m_KeyEvents[0].m_Text, ==, NStr::CStr("A"));
+			DMibExpect(Collector.m_KeyEvents[1].m_Text, ==, NStr::CStr("b"));
+		}
+
+		{
+			DMibTestPath("Caps Lock Text");
+
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[97;65u\x1B[97;66u\x1B[49;65u\x1B[97:65;66u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 4);
+			DMibExpect(Collector.m_KeyEvents[0].m_Text, ==, NStr::CStr("A"));
+			DMibExpect(Collector.m_KeyEvents[1].m_Text, ==, NStr::CStr("a"));
+			DMibExpect(Collector.m_KeyEvents[2].m_Text, ==, NStr::CStr("1"));
+
+			// The supplied shifted character takes precedence over the Caps Lock fallback.
+			DMibExpect(Collector.m_KeyEvents[3].m_Text, ==, NStr::CStr("A"));
+		}
+
+		{
+			DMibTestPath("Control Codes Of Keys");
+
+			// Both 8 and 127 can represent modified Backspace in CSI u reports.
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[8;2u\x1B[8;6u\x1B[9;5u\x1B[13;2u\x1B[27;5u\x1B[127;2u");
+
+			// Bit 0x08 means Meta for code 8 and Super for code 127.
+			Collector.m_Parser.f_AddInput("\x1B[8;9u\x1B[8;10u\x1B[127;9u\x1B[8;17u\x1B[08;33u");
+
+			// CSI 8 requires a modifier parameter and no other fields for xterm Backspace.
+			Collector.m_Parser.f_AddInput("\x1B[8;65u\x1B[8;2:3u\x1B[8;2;97u\x1B[8:8;2u\x1B[8u\x1B[8;u");
+
+			TCVector<NStorage::TCTuple<ch32, EKeyModifier>> Keys;
+			NStr::CStr Texts;
+			for (CKeyEvent const &Event : Collector.m_KeyEvents)
+			{
+				Keys.f_InsertLast({Event.m_ScanCode, Event.m_Modifiers});
+				Texts += Event.m_Text;
+			}
+
+			TCVector<NStorage::TCTuple<ch32, EKeyModifier>> Expected =
+				{
+					{ch32(EKey::mc_Backspace), EKeyModifier::mc_Shift}
+					, {ch32(EKey::mc_Backspace), EKeyModifier::mc_Ctrl | EKeyModifier::mc_Shift}
+					, {ch32(EKey::mc_Tab), EKeyModifier::mc_Ctrl}
+					, {ch32(EKey::mc_Enter), EKeyModifier::mc_Shift}
+					, {ch32(EKey::mc_Escape), EKeyModifier::mc_Ctrl}
+					, {ch32(EKey::mc_Backspace), EKeyModifier::mc_Shift}
+					, {ch32(EKey::mc_Backspace), EKeyModifier::mc_Meta}
+					, {ch32(EKey::mc_Backspace), EKeyModifier::mc_Meta | EKeyModifier::mc_Shift}
+					, {ch32(EKey::mc_Backspace), EKeyModifier::mc_Super}
+					, {ch32(EKey::mc_Backspace), EKeyModifier::mc_Super}
+					, {ch32(EKey::mc_Backspace), EKeyModifier::mc_Hyper}
+				}
+			;
+
+			DMibExpectTrue(Keys == Expected);
+			DMibExpect(Texts, ==, NStr::CStr());
+		}
+
+		{
+			DMibTestPath("Caps Lock Text Of Latin-1");
+
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[246;65u\x1B[246:214;66u\x1B[246;2u\x1B[246;66u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 4);
+			DMibExpect(Collector.m_KeyEvents[2].m_Text, ==, NStr::CStr("Ö"));
+			DMibExpect(Collector.m_KeyEvents[3].m_Text, ==, NStr::CStr("ö"));
+			DMibExpect(Collector.m_KeyEvents[0].m_Text, ==, NStr::CStr("Ö"));
+			DMibExpect(Collector.m_KeyEvents[1].m_Text, ==, NStr::CStr("Ö"));
+		}
+
+		{
+			DMibTestPath("Control Characters Are No Text");
+
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[97;1;10u\x1B[155u\x1B[98:155:155;2u\x1B[99:10:7;2u\x1B[1u\x1B[100:57364;2u\x1B[101:57455;2u\x1B[102:62720;2u");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 6);
+			DMibExpect(Collector.m_KeyEvents[0].m_ScanCode, ==, ch32('a'));
+			DMibExpect(Collector.m_KeyEvents[0].m_Text, ==, NStr::CStr());
+			DMibExpect(Collector.m_KeyEvents[1].m_ScanCode, ==, ch32('b'));
+			DMibExpect(Collector.m_KeyEvents[1].m_Text, ==, NStr::CStr("B"));
+			DMibExpect(Collector.m_KeyEvents[1].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[2].m_Text, ==, NStr::CStr("C"));
+			DMibExpect(Collector.m_KeyEvents[2].m_BaseLayoutKey, ==, ch32(0));
+			DMibExpect(Collector.m_KeyEvents[3].m_Text, ==, NStr::CStr("D"));
+
+			// 57455 and 62720 are private-use codes. Neither supplies shifted text.
+			DMibExpect(Collector.m_KeyEvents[4].m_Text, ==, NStr::CStr("E"));
+			DMibExpect(Collector.m_KeyEvents[5].m_Text, ==, NStr::CStr("F"));
+		}
+
+		{
+			DMibTestPath("Malformed Reports");
+
+			Collector.m_MouseEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[<0;?;1M\x1B[<0;0;1M\x1B[<0;2147483648;1M\x1B[<:;1;1M");
+
+			// Extra buttons and wheel releases have no corresponding event.
+			Collector.m_Parser.f_AddInput("\x1B[<128;1;1M\x1B[<256;1;1M\x1B[<64;1;1m");
+
+			// Motion cannot coincide with a wheel event or a release.
+			Collector.m_Parser.f_AddInput("\x1B[<96;1;1M\x1B[<32;2;3m");
+
+			// Button code 3 requires motion.
+			Collector.m_Parser.f_AddInput("\x1B[<3;1;1M\x1B[<3;1;1m");
+
+			DMibExpect(Collector.m_MouseEvents.f_GetLen(), ==, 0);
+
+			umint nReplies = 0;
+			CAnsiEncodingParseInput ReplyParser
+				(
+					{
+						.m_fOnComprehensiveKeySupport = [&](uint8 _Flags)
+						{
+							++nReplies;
+						}
+					}
+				)
+			;
+
+			ReplyParser.f_AddInput("\x1B[?257u\x1B[?1?u\x1B[?1;2u");
+
+			DMibExpect(nReplies, ==, 0u);
+		}
+
+		{
 			DMibTestPath("Release Event");
 
 			Collector.m_KeyEvents.f_Clear();
@@ -262,6 +415,16 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 			DMibExpect(Collector.m_KeyEvents.f_GetLen(), ==, 1);
 			DMibExpect(Collector.m_KeyEvents[0].m_ScanCode, ==, ch32('a'));
 			DMibExpect(Collector.m_KeyEvents[0].m_EventType == EKeyEventType::mc_Release, ==, true);
+
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B[97;1:3;97u\x1B[1;1:3;97A");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 2);
+			DMibExpectTrue(Collector.m_KeyEvents[0].m_EventType == EKeyEventType::mc_Release);
+			DMibExpect(Collector.m_KeyEvents[0].m_Text, ==, NStr::CStr());
+			DMibExpectTrue(Collector.m_KeyEvents[1].m_EventType == EKeyEventType::mc_Release);
+			DMibExpect(Collector.m_KeyEvents[1].m_Text, ==, NStr::CStr());
 		}
 
 		{
@@ -355,6 +518,25 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 				DMibExpect(Collector.m_KeyEvents.f_GetLen(), ==, 1);
 				DMibExpect(Collector.m_KeyEvents[0].m_HandlingReportID, ==, uint16(0));
 			}
+
+			{
+				DMibTestPath("Legacy Forms");
+
+				Collector.m_KeyEvents.f_Clear();
+
+				Collector.m_Parser.f_AddInput("\x1B[1;5;;42A\x1B[5;1:3;;43~\x1B[1;2;;44Z\x1B[1;5;97;45A\x1B[5;1;;42;1~\x1B[12;1;;42R");
+
+				DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 4);
+				DMibExpect(Collector.m_KeyEvents[3].m_Text, ==, NStr::CStr("a"));
+				DMibExpect(Collector.m_KeyEvents[3].m_HandlingReportID, ==, uint16(45));
+				DMibExpect(Collector.m_KeyEvents[0].f_Is(EKey::mc_Up, EKeyModifier::mc_Ctrl), ==, true);
+				DMibExpect(Collector.m_KeyEvents[0].m_HandlingReportID, ==, uint16(42));
+				DMibExpect(Collector.m_KeyEvents[2].f_Is(EKey::mc_Tab, EKeyModifier::mc_Shift), ==, true);
+				DMibExpect(Collector.m_KeyEvents[2].m_HandlingReportID, ==, uint16(44));
+				DMibExpect(Collector.m_KeyEvents[1].m_ScanCode, ==, ch32(EKey::mc_PageUp));
+				DMibExpect(Collector.m_KeyEvents[1].m_EventType == EKeyEventType::mc_Release, ==, true);
+				DMibExpect(Collector.m_KeyEvents[1].m_HandlingReportID, ==, uint16(43));
+			}
 		}
 
 		{
@@ -440,9 +622,9 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 		{
 			DMibTestPath("Escape Timeout Alt Prefix");
 
-			auto fCheckAlt = [&](NStr::CStr const &_Input, ch32 _Character)
+			auto fCheckAlt = [&](NStr::CStr const &_Name, NStr::CStr const &_Input, ch32 _Character)
 				{
-					DMibTestPath(_Input.f_Extract(1));
+					DMibTestPath(_Name);
 
 					Collector.m_KeyEvents.f_Clear();
 
@@ -463,13 +645,13 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 				}
 			;
 
-			fCheckAlt("\x1B[", ch32('['));
-			fCheckAlt("\x1BO", ch32('O'));
-			fCheckAlt("\x1B]", ch32(']'));
-			fCheckAlt("\x1BP", ch32('P'));
-			fCheckAlt("\x1BX", ch32('X'));
-			fCheckAlt("\x1B^", ch32('^'));
-			fCheckAlt("\x1B_", ch32('_'));
+			fCheckAlt("CSI", "\x1B[", ch32('['));
+			fCheckAlt("SS3", "\x1BO", ch32('O'));
+			fCheckAlt("OSC", "\x1B]", ch32(']'));
+			fCheckAlt("DCS", "\x1BP", ch32('P'));
+			fCheckAlt("SOS", "\x1BX", ch32('X'));
+			fCheckAlt("PM", "\x1B^", ch32('^'));
+			fCheckAlt("APC", "\x1B_", ch32('_'));
 		}
 
 		{
@@ -543,6 +725,18 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Obsolete Encoding Split After Escape");
+
+			Collector.m_KeyEvents.f_Clear();
+
+			Collector.m_Parser.f_AddInput("\x1B\xF8");
+			Collector.m_Parser.f_AddInput("\x88\x80\x80\x80x");
+
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 1);
+			DMibExpect(Collector.m_KeyEvents[0].m_ScanCode, ==, ch32('x'));
+		}
+
+		{
 			DMibTestPath("Escape Timeout Latin-1 Alt");
 
 			Collector.m_KeyEvents.f_Clear();
@@ -573,7 +767,7 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 
 			Collector.m_Parser.f_AddInput("\x1B\xE2\x82");
 
-			// E2 82 lacks its final byte. Only E2 contributes to the Alt shortcut.
+			// The continuation byte rules out Latin-1 even though the last UTF-8 byte is missing.
 			bool bFirstFlushPending = Collector.m_Parser.f_Flush();
 			bool bSecondFlushPending = Collector.m_Parser.f_Flush();
 
@@ -582,10 +776,8 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 
 			Collector.m_Parser.f_AddInput("x");
 
-			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 2);
-			DMibExpect(Collector.m_KeyEvents[0].m_ScanCode, ==, ch32(0xE2));
-			DMibExpect(Collector.m_KeyEvents[0].m_Modifiers == EKeyModifier::mc_Alt, ==, true);
-			DMibExpect(Collector.m_KeyEvents[1].m_ScanCode, ==, ch32('x'));
+			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 1);
+			DMibExpect(Collector.m_KeyEvents[0].m_ScanCode, ==, ch32('x'));
 		}
 
 		{
@@ -613,9 +805,9 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 		{
 			DMibTestPath("Escape Timeout Recovers");
 
-			auto fCheckRecovers = [&](NStr::CStr const &_Input, NStr::CStr const &_Keys)
+			auto fCheckRecovers = [&](NStr::CStr const &_Name, NStr::CStr const &_Input, NStr::CStr const &_Keys)
 				{
-					DMibTestPath(_Input.f_Extract(1));
+					DMibTestPath(_Name);
 
 					Collector.m_KeyEvents.f_Clear();
 
@@ -646,9 +838,9 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 			;
 
 			// Alt+] followed by 'a' is indistinguishable from the start of an OSC string.
-			fCheckRecovers("\x1B]a", "]a");
-			fCheckRecovers("\x1B[1", "[1");
-			fCheckRecovers("\x1BPxy", "Pxy");
+			fCheckRecovers("OSC", "\x1B]a", "]a");
+			fCheckRecovers("CSI", "\x1B[1", "[1");
+			fCheckRecovers("DCS", "\x1BPxy", "Pxy");
 		}
 
 		{
@@ -689,6 +881,13 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 
 				DMibExpect(Collector.m_Parser.f_HasPendingInput(), ==, false);
 				DMibExpect(Collector.m_Pastes, ==, _ExpectedPastes);
+
+				// In these cases the paste callback must follow all key callbacks.
+				TCVector<umint> nExpectedKeysBefore;
+				for (umint iPaste = 0; iPaste < _ExpectedPastes.f_GetLen(); ++iPaste)
+					nExpectedKeysBefore.f_InsertLast(_Expected.f_GetLen());
+
+				DMibExpect(Collector.m_nKeysBeforePastes, ==, nExpectedKeysBefore);
 
 				DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, _Expected.f_GetLen());
 				for (umint iKey = 0; iKey < _Expected.f_GetLen(); ++iKey)
@@ -770,6 +969,66 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 		fCheck("SS3 With Modifier", "\x1BO5P", {fKey(ch32(EKey::mc_F1), EKeyModifier::mc_Ctrl)}, {});
 		fCheck("SS3 With Parameters", "\x1BO1;2P", {fKey(ch32(EKey::mc_F1), EKeyModifier::mc_Shift)}, {});
 		fCheck("SS3 With Too Many Parameters", "\x1BO1;2;3Px", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("SS3 With Another First Parameter", "\x1BO9;2Px", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("SS3 With Modifier Zero", "\x1BO0Px", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Cursor Position Report", "\x1B[12;3Rx", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Ctrl+Alt+Backspace", "\x1B\x08", {fKey(ch32(EKey::mc_Backspace), EKeyModifier::mc_Ctrl | EKeyModifier::mc_Alt)}, {});
+		fCheck("Bell In A String", "\x1BXa\x07" "b\x1B\\x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Zero Padded Prefixes", "\x1B[01;2A\x1BO01;2P", {fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Shift), fKey(ch32(EKey::mc_F1), EKeyModifier::mc_Shift)}, {});
+		fCheck("xterm Prefixed Modifiers", "\x1B[>1;2A", {fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Shift)}, {});
+		fCheck("xterm Prefixed Tilde Key", "\x1B[>5;2~", {fKey(ch32(EKey::mc_PageUp), EKeyModifier::mc_Shift)}, {});
+		fCheck("Modifier Without Prefix", "\x1B[5A", {fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Ctrl)}, {});
+		fCheck("xterm Meta", "\x1B[9A\x1B[>5;9~", {fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Meta), fKey(ch32(EKey::mc_PageUp), EKeyModifier::mc_Meta)}, {});
+		fCheck("xterm Functional Key Code", "\x1B[57938;1u", {fKey(ch32(57938))}, {});
+		fCheck
+			(
+				"xterm Other Keys"
+				, "\x1B[27;5;9~\x1B[27;2;32~\x1B[27;6;65~\x1B[27;9;8~\x1B[27;1;57938~"
+				,
+				{
+					fKey(ch32(EKey::mc_Tab), EKeyModifier::mc_Ctrl)
+					, fKey(ch32(EKey::mc_Space), EKeyModifier::mc_Shift, " ")
+					, fKey(ch32('A'), EKeyModifier::mc_Ctrl | EKeyModifier::mc_Shift)
+					, fKey(ch32(EKey::mc_Backspace), EKeyModifier::mc_Meta)
+					, fKey(ch32(57938))
+				}
+				, {}
+			)
+		;
+		fCheck("xterm Other Keys Malformed", "\x1B[27;5~\x1B[27;;9~\x1B[27;5;0~\x1B[27;5;1~\x1B[27;5;9;1~x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck
+			(
+				"Functional Keys With Text"
+				, "\x1B[1;2;97A\x1B[1;2;233D\x1B[5;1;97:98~\x1B[1;2;99Z\x1B[1;5;97;42A\x1B[1;5;A"
+				,
+				{
+					fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Shift, "a")
+					, fKey(ch32(EKey::mc_Left), EKeyModifier::mc_Shift, "\xC3\xA9")
+					, fKey(ch32(EKey::mc_PageUp), EKeyModifier::mc_None, "ab")
+					, fKey(ch32(EKey::mc_Tab), EKeyModifier::mc_Shift, "c")
+					, fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Ctrl, "a")
+					, fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Ctrl)
+				}
+				, {}
+			)
+		;
+		fCheck("SS3 Meta", "\x1BO9A", {fKey(ch32(EKey::mc_Up), EKeyModifier::mc_Meta)}, {});
+		fCheck("SS3 With Mintty Modifiers", "\x1BO17k\x1BO33k", {fKey(ch32('+'), EKeyModifier::mc_Super), fKey(ch32('+'), EKeyModifier::mc_Hyper)}, {});
+		fCheck("SS3 With Modifiers No Terminal Sends", "\x1BO65Ax", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("SS3 With An Empty Modifier", "\x1BO1;Px", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Broken Codepoint After Escape", "\x1B\xE0\x80x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Obsolete Encoding After Escape", "\x1B\xF8\x88\x80\x80\x80x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Encoded Control After Escape", "\x1B\xC2\x85x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Invalid UTF-8", "\xED\xA0\x80\xE0\x81\xA1\xFF\xC3x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Text Without Key Or Text", "\x1B[0u\x1B[0;1;10u\x1B[0;1:3;97ux", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Text Without Key", "\x1B[0;1;229u", {fKey(ch32(0), EKeyModifier::mc_None, "\xC3\xA5")}, {});
+		fCheck("Character With The Code Of Up", "\xEE\x80\x88", {fKey(ch32(0), EKeyModifier::mc_None, "\xEE\x80\x88")}, {});
+		fCheck("Private Use Character Before Insert", "\xEE\x80\x80", {fKey(ch32(0xE000), EKeyModifier::mc_None, "\xEE\x80\x80")}, {});
+		fCheck("Private Use Character", "\xEF\xA3\xBF", {fKey(ch32(0xF8FF), EKeyModifier::mc_None, "\xEF\xA3\xBF")}, {});
+		fCheck("Character With The Code Of Up After Escape", "\x1B\xEE\x80\x88x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Overlong Character After Escape", "\x1B\xE0\x83\xA9x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Encoded Control Characters", "\xC2\x85\xC0\x8Ax", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Overlong Control After Escape", "\x1B\xC0\x8Ax", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
 		fCheck("SS3 With Modifiers Out Of Range", "\x1BO257px", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
 		fCheck("SS3 Without Parameters", "\x1BOP", {fKey(ch32(EKey::mc_F1))}, {});
 		fCheck
@@ -812,9 +1071,9 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 			DMibExpect(Collector.m_KeyEvents[0].f_Is(EKey::mc_F1, EKeyModifier::mc_Ctrl), ==, true);
 		}
 
-		// The byte that interrupts UTF-8 can itself start an arrow key.
+		// Only an isolated byte qualifies for the Latin-1 fallback.
 		fCheck("Alt And Lead Byte Then Up", "\x1B\xC3\x1B[A", {fKey(ch32(0xC3), EKeyModifier::mc_Alt), Up}, {});
-		fCheck("Alt And Broken Three Byte Codepoint Then Key", "\x1B\xE2\x82x", {fKey(ch32(0xE2), EKeyModifier::mc_Alt), fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
+		fCheck("Escape And Broken Three Byte Codepoint Then Key", "\x1B\xE2\x82x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
 		fCheck("Alt And Lead Byte Then Key", "\x1B\xE9x", {fKey(ch32(0xE9), EKeyModifier::mc_Alt), fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
 		fCheck("String Terminated By ST", "\x1B]0;Title\x1B\\x", {fKey(ch32('x'), EKeyModifier::mc_None, "x")}, {});
 
@@ -832,6 +1091,7 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 
 			DMibAssert(Collector.m_Pastes.f_GetLen(), ==, 1);
 			DMibExpect(Collector.m_Pastes[0], ==, NStr::CStr("a\tb\r\x1B[A"));
+			DMibExpect(Collector.m_nKeysBeforePastes[0], ==, 1);
 
 			DMibAssert(Collector.m_KeyEvents.f_GetLen(), ==, 2);
 			DMibExpect(Collector.m_KeyEvents[0].m_ScanCode, ==, ch32('x'));
@@ -871,12 +1131,11 @@ void CAnsiEncodingParseInput_Tests::f_DoTests()
 
 			Collector.m_Parser.f_AddInput("\x1B[200~ab\x1B[20");
 
+			bool bPending = true;
 			for (umint iFlush = 1; iFlush < CAnsiEncodingParseInput::mc_nPasteQuietFlushes; ++iFlush)
-			{
-				if (!Collector.m_Parser.f_Flush())
-					break;
-			}
+				bPending = bPending && Collector.m_Parser.f_Flush();
 
+			DMibExpectTrue(bPending);
 			DMibExpect(Collector.m_Pastes.f_GetLen(), ==, 0);
 
 			DMibExpect(Collector.m_Parser.f_Flush(), ==, false);
