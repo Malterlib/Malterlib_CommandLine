@@ -739,9 +739,9 @@ namespace NMib::NCommandLine
 
 	namespace
 	{
-		// Decodes the UTF-8 codepoint at _pParse and advances past it. The buffer is NUL
-		// terminated; invalid or truncated sequences decode as their first byte so every input
-		// byte round-trips unchanged into the output lines.
+		// Advance through a NUL-terminated buffer. If a continuation byte is missing, consume only
+		// the first byte and return its value. This decoder accepts overlong encodings, so callers
+		// that need to recognize a literal control byte must inspect the input before decoding.
 		ch32 fg_DecodeUTF8Char(uch8 const * &_pParse)
 		{
 			uch8 First = *_pParse;
@@ -813,6 +813,40 @@ namespace NMib::NCommandLine
 			}
 
 			return false;
+		}
+
+		// Return the exclusive byte offset after trimming. Keep styled spaces even when output styles
+		// are disabled so both line breakers measure the same width. Trim trailing tabs even when styled.
+		// _Properties is the style before _iNextPoint, which may precede _Position.
+		auto fg_LineBreakTrimmedEnd
+			(
+				ch8 const *_pStripped
+				, umint _Position
+				, umint _EndPosition
+				, TCVector<CLineBreakPropertyPoint> const &_PropertyPoints
+				, umint _iNextPoint
+				, CAnsiEncodingParse::CActiveProperties const &_Properties
+			)
+			-> umint
+		{
+			umint iPoint = _iNextPoint;
+			while (iPoint < _PropertyPoints.f_GetLen() && _PropertyPoints[iPoint].m_Offset < _EndPosition)
+				++iPoint;
+
+			umint End = _EndPosition;
+			while (End > _Position && fg_LineBreakIsTrimmed(_pStripped[End - 1]))
+			{
+				while (iPoint > _iNextPoint && _PropertyPoints[iPoint - 1].m_Offset >= End)
+					--iPoint;
+
+				bool bStyled = (iPoint > _iNextPoint ? _PropertyPoints[iPoint - 1].m_Properties : _Properties) != CAnsiEncodingParse::CActiveProperties{};
+				if (bStyled && _pStripped[End - 1] == ' ')
+					break;
+
+				--End;
+			}
+
+			return End;
 		}
 
 		// First phase of line breaking: strips escape sequences and records the active properties
@@ -938,12 +972,23 @@ namespace NMib::NCommandLine
 			}
 		}
 
-		// Second phase: the wrap state machine over the stripped UTF-8 bytes. Lines are reported
-		// front to back through _fOutputLine(pStart, nBytes, DisplayLen, bLeadingEllipsis), and
-		// _fAppendEllipsis(WidthDelta) appends a trailing "…" to the most recently output line.
-		template <typename tf_FOutputLine, typename tf_FAppendEllipsis>
-		void fg_LineBreakWalk(CStr const &_Stripped, umint _Length, CAnsiEncoding::EWordWrap _WordWrap, tf_FOutputLine &&_fOutputLine, tf_FAppendEllipsis &&_fAppendEllipsis)
+		// Walk the stripped UTF-8 text in order. _fOutputLine receives the start, byte count, display width,
+		// whether to prepend an ellipsis and whether to trim. The width includes any leading ellipsis.
+		// _fAppendEllipsis adds a trailing ellipsis and its width adjustment to the last line.
+		// _fTrimmedEnd must use the same trimming rules as _fOutputLine when looking ahead.
+		template <typename tf_FOutputLine, typename tf_FAppendEllipsis, typename tf_FTrimmedEnd>
+		auto fg_LineBreakWalk
+			(
+				CStr const &_Stripped
+				, umint _Length
+				, CAnsiEncoding::EWordWrap _WordWrap
+				, tf_FOutputLine &&_fOutputLine
+				, tf_FAppendEllipsis &&_fAppendEllipsis
+				, tf_FTrimmedEnd &&_fTrimmedEnd
+			)
+			-> void
 		{
+			bool bWrapsWords = _WordWrap == CAnsiEncoding::EWordWrap_Word || _WordWrap == CAnsiEncoding::EWordWrap_WordEllipsis;
 			ch8 const *pStrippedBase = _Stripped.f_GetStr();
 			uch8 const *pParse = (uch8 const *)pStrippedBase;
 			uch8 const *pParseStart = pParse;
@@ -953,9 +998,9 @@ namespace NMib::NCommandLine
 			umint MaxLen = _Length;
 
 			bool bWasEllipsis = false;
-			auto fOutputLine = [&](uch8 const *_pStart, umint _nBytes, umint _DisplayLen)
+			auto fOutputLine = [&](uch8 const *_pStart, umint _nBytes, umint _DisplayLen, bool _bTrims = true)
 				{
-					_fOutputLine(_pStart, _nBytes, _DisplayLen, bWasEllipsis);
+					_fOutputLine(_pStart, _nBytes, _DisplayLen, bWasEllipsis, _bTrims);
 					bWasEllipsis = false;
 				}
 			;
@@ -965,11 +1010,18 @@ namespace NMib::NCommandLine
 			auto pLastDisplayPoint = pParse;
 			umint LastWordLen = 0;
 			umint LastDisplayPointLen = 0;
+			uch8 const *pWhiteSpaceEnd = pParse;
+			uch8 const *pTrimmedEnd = pParse;
+			bool bAfterIndentation = true;
+			bool bAfterSeparator = false;
+			bool bAfterMarkedWhiteSpace = false;
 
 			while (*pParse)
 			{
+				// Test the byte before decoding. The overlong sequence C0 8A also decodes to LF.
+				bool bNewLine = fg_CharIsNewLine(*pParse);
 				ch32 Char = fg_DecodeUTF8Char(pParse);
-				if (Char == '\r' || Char == '\n')
+				if (bNewLine)
 				{
 					fOutputLine(pParseStart, (pParse - pParseStart) - 1, Len);
 
@@ -996,18 +1048,71 @@ namespace NMib::NCommandLine
 				if (!fg_CharIsCombining(Char))
 					++Len;
 
+				bool bMarked = false;
 				while (*pParse && fg_CharIsCombining(fg_PeekUTF8Char(pParse)))
 				{
 					fg_DecodeUTF8Char(pParse);
-
-					// A space carrying a mark counts as visible text when deciding where indentation ends.
-					if (!fg_CharIsCombining(Char))
-						bOnlyWhitespaceAfterNewLine = false;
+					bMarked = true;
 				}
+
+				// Save a break before a run of marked spaces only if the preceding text occupies a column before trimming.
+				// Leading combining marks alone occupy no columns.
+				bool bSeparator = fg_CharIsWhiteSpaceNoLines(Char) && !bMarked;
+				bool bMarkedWhiteSpace = fg_CharIsWhiteSpaceNoLines(Char) && bMarked;
+				if (bMarkedWhiteSpace && !bAfterMarkedWhiteSpace && pLastDisplayPoint != pParseStart && LastDisplayPointLen)
+				{
+					pLastWord = pLastDisplayPoint;
+					LastWordLen = LastDisplayPointLen;
+				}
+
+				if (bMarked && !fg_CharIsCombining(Char))
+					bOnlyWhitespaceAfterNewLine = false;
 
 				if (Len == MaxLen && *pParse && !fg_CharIsNewLine(*pParse))
 				{
-					if ((_WordWrap == CAnsiEncoding::EWordWrap_Word || _WordWrap == CAnsiEncoding::EWordWrap_WordEllipsis) && pLastWord)
+					// Reuse the lookahead when a long run of whitespace spans several lines.
+					if (pWhiteSpaceEnd <= pParse)
+					{
+						pWhiteSpaceEnd = pParse;
+						fg_SkipPlainWhiteSpace(pWhiteSpaceEnd);
+						pTrimmedEnd = _fTrimmedEnd(pParse, pWhiteSpaceEnd);
+					}
+
+					// Word wrapping may skip styled separators between words. The lookahead does not skip indentation
+					// before text, but line output can still trim a line of plain spaces to an empty line.
+					bool bEndsLine = !*pWhiteSpaceEnd || fg_CharIsNewLine(*pWhiteSpaceEnd);
+					bool bTrimmed = pTrimmedEnd <= pParse;
+					bool bSkips = bEndsLine ? bTrimmed : !bOnlyWhitespaceAfterNewLine && (bWrapsWords || bTrimmed);
+
+					bool bBeforeMarkedWhiteSpace = pWhiteSpaceEnd == pParse && fg_CharIsWhiteSpaceNoLines(fg_PeekUTF8Char(pParse));
+					bool bAtWhiteSpace = bSeparator || pWhiteSpaceEnd > pParse || (bBeforeMarkedWhiteSpace && !bMarkedWhiteSpace);
+
+					if ((bEndsLine && bSkips) || (bAtWhiteSpace && (bWrapsWords || _WordWrap == CAnsiEncoding::EWordWrap_CharacterEllipsis)))
+					{
+						fOutputLine(pParseStart, pParse - pParseStart, Len);
+
+						if (bSkips)
+							pParse = pWhiteSpaceEnd;
+
+						if (bEndsLine && bSkips)
+						{
+							bLastWasNewLine = *pParse != 0;
+							bOnlyWhitespaceAfterNewLine = true;
+							fg_ParseEndOfLine(pParse);
+						}
+
+						pParseStart = pParse;
+						pLastWord = nullptr;
+						Len = 0;
+						pLastDisplayPoint = pParse;
+						LastDisplayPointLen = 0;
+
+						continue;
+					}
+
+					// Character wrapping with ellipses can use a saved break before marked spaces to keep them with
+					// the next character. A leading run has no such break and can stay behind on this line.
+					if (pLastWord && (bWrapsWords || (bAfterMarkedWhiteSpace && _WordWrap == CAnsiEncoding::EWordWrap_CharacterEllipsis)))
 					{
 						if (pLastWord - pParseStart)
 						{
@@ -1022,48 +1127,44 @@ namespace NMib::NCommandLine
 						fg_SkipPlainWhiteSpace(pParseStart);
 						pParse = pParseStart;
 					}
-					else
+					else if (_WordWrap == CAnsiEncoding::EWordWrap_WordEllipsis || _WordWrap == CAnsiEncoding::EWordWrap_CharacterEllipsis)
 					{
-						if (_WordWrap == CAnsiEncoding::EWordWrap_WordEllipsis || _WordWrap == CAnsiEncoding::EWordWrap_CharacterEllipsis)
+						// Keep indentation before an ellipsis. A break at a word separator needs no ellipsis.
+						bool bEllipsis = (bAfterIndentation || !bAfterSeparator) && !bMarkedWhiteSpace;
+
+						fOutputLine(pParseStart, pLastDisplayPoint - pParseStart, LastDisplayPointLen, !(bEllipsis && bAfterIndentation));
+
+						if (bEllipsis)
 						{
-							fOutputLine(pParseStart, pLastDisplayPoint - pParseStart, LastDisplayPointLen);
-							if (!fg_CharIsWhiteSpaceNoLines(fg_PeekUTF8Char(pLastDisplayPoint)))
-							{
-								_fAppendEllipsis(1);
-								bWasEllipsis = true;
-								pParse = pParseStart = pLastDisplayPoint;
-							}
-							else
-							{
-								pParse = pLastDisplayPoint;
-								fg_SkipPlainWhiteSpace(pParse);
-								pParseStart = pParse;
-							}
-						}
-						else if (_WordWrap == CAnsiEncoding::EWordWrap_None)
-							fOutputLine(pParseStart, pParse - pParseStart, Len);
-						else if (_WordWrap == CAnsiEncoding::EWordWrap_Ellipsis)
-						{
-							fOutputLine(pParseStart, pLastDisplayPoint - pParseStart, LastDisplayPointLen + 1);
-							_fAppendEllipsis(0);
-						}
-						else
-						{
-							fOutputLine(pParseStart, pParse - pParseStart, Len);
-							pParseStart = pParse;
+							_fAppendEllipsis(1);
+							bWasEllipsis = true;
 						}
 
-						if (_WordWrap == CAnsiEncoding::EWordWrap_None || _WordWrap == CAnsiEncoding::EWordWrap_Ellipsis)
+						pParse = pParseStart = pLastDisplayPoint;
+					}
+					else if (_WordWrap == CAnsiEncoding::EWordWrap_None || _WordWrap == CAnsiEncoding::EWordWrap_Ellipsis)
+					{
+						if (_WordWrap == CAnsiEncoding::EWordWrap_None)
+							fOutputLine(pParseStart, pParse - pParseStart, Len);
+						else
 						{
-							fg_ParseToEndOfLine(pParse);
-							if (fg_CharIsNewLine(*pParse))
-							{
-								bLastWasNewLine = true;
-								bOnlyWhitespaceAfterNewLine = true;
-							}
-							fg_ParseEndOfLine(pParse);
-							pParseStart = pParse;
+							fOutputLine(pParseStart, pLastDisplayPoint - pParseStart, LastDisplayPointLen + 1, !bAfterIndentation);
+							_fAppendEllipsis(0);
 						}
+
+						fg_ParseToEndOfLine(pParse);
+						if (fg_CharIsNewLine(*pParse))
+						{
+							bLastWasNewLine = true;
+							bOnlyWhitespaceAfterNewLine = true;
+						}
+						fg_ParseEndOfLine(pParse);
+						pParseStart = pParse;
+					}
+					else
+					{
+						fOutputLine(pParseStart, pParse - pParseStart, Len);
+						pParseStart = pParse;
 					}
 
 					pLastWord = nullptr;
@@ -1073,13 +1174,16 @@ namespace NMib::NCommandLine
 						Len = 0;
 				}
 
-				if (fg_CharIsWhiteSpaceNoLines(Char) && !bOnlyWhitespaceAfterNewLine)
+				if (bSeparator && !bOnlyWhitespaceAfterNewLine)
 				{
 					pLastWord = pParse;
 					LastWordLen = Len;
 				}
 				pLastDisplayPoint = pParse;
 				LastDisplayPointLen = Len;
+				bAfterIndentation = bOnlyWhitespaceAfterNewLine;
+				bAfterSeparator = bSeparator;
+				bAfterMarkedWhiteSpace = bMarkedWhiteSpace;
 			}
 
 			if (pParseStart != pParse || bLastWasNewLine)
@@ -1106,12 +1210,20 @@ namespace NMib::NCommandLine
 		umint iNextPoint = 0;
 		CAnsiEncodingParse::CActiveProperties ActiveProperties;
 
+		auto fTrimmedEnd = [&](uch8 const *_pStart, uch8 const *_pEnd) -> uch8 const *
+			{
+				uch8 const *pBase = (uch8 const *)pStrippedBase;
+
+				return pBase + fg_LineBreakTrimmedEnd(pStrippedBase, umint(_pStart - pBase), umint(_pEnd - pBase), PropertyPoints, iNextPoint, ActiveProperties);
+			}
+		;
+
 		fg_LineBreakWalk
 			(
 				Stripped
 				, _Length
 				, _WordWrap
-				, [&](uch8 const *_pStart, umint _nBytes, umint _DisplayLen, bool _bLeadingEllipsis)
+				, [&](uch8 const *_pStart, umint _nBytes, umint _DisplayLen, bool _bLeadingEllipsis, bool _bTrims)
 				{
 					umint Position = umint((ch8 const *)_pStart - pStrippedBase);
 					umint EndPos = Position + _nBytes;
@@ -1121,6 +1233,10 @@ namespace NMib::NCommandLine
 						ActiveProperties = PropertyPoints[iNextPoint].m_Properties;
 						++iNextPoint;
 					}
+
+					umint TrimmedEnd = _bTrims ? fg_LineBreakTrimmedEnd(pStrippedBase, Position, EndPos, PropertyPoints, iNextPoint, ActiveProperties) : EndPos;
+					umint DisplayLen = _DisplayLen - (EndPos - TrimmedEnd);
+					EndPos = TrimmedEnd;
 
 					CStr ToOutput;
 					if (_bLeadingEllipsis)
@@ -1207,9 +1323,6 @@ namespace NMib::NCommandLine
 					if (bSetProperties)
 						ToOutput += f_Default();
 
-					umint OriginalLen = ToOutput.f_GetLen();
-					fg_StrTrimRight(ToOutput);
-					umint DisplayLen = _DisplayLen - (OriginalLen - ToOutput.f_GetLen());
 					Output.f_Insert({fg_Move(ToOutput), DisplayLen});
 				}
 				, [&](umint _WidthDelta)
@@ -1218,6 +1331,7 @@ namespace NMib::NCommandLine
 					LastOutput.m_String += "…";
 					LastOutput.m_Width += _WidthDelta;
 				}
+				, fTrimmedEnd
 			)
 		;
 	}
@@ -1231,7 +1345,6 @@ namespace NMib::NCommandLine
 		TCVector<CLineBreakPropertyPoint> PropertyPoints;
 		{
 			// The source is stored before any views are made so they point at its final buffer
-			// (short strings live inline in the string object)
 			CStr Stripped;
 			fg_LineBreakParse(_String, Stripped, PropertyPoints);
 			o_Text.m_Source = fg_Move(Stripped);
@@ -1244,6 +1357,15 @@ namespace NMib::NCommandLine
 
 		umint iNextPoint = 0;
 		CActiveProperties ActiveProperties;
+		CActiveProperties EllipsisProperties; // Both ellipses at a split use the style at the cut, before trimming.
+
+		auto fTrimmedEnd = [&](uch8 const *_pStart, uch8 const *_pEnd) -> uch8 const *
+			{
+				uch8 const *pBase = (uch8 const *)pStrippedBase;
+
+				return pBase + fg_LineBreakTrimmedEnd(pStrippedBase, umint(_pStart - pBase), umint(_pEnd - pBase), PropertyPoints, iNextPoint, ActiveProperties);
+			}
+		;
 
 		// Ellipses cannot be spliced into the source views, so they are runs of their own viewing
 		// constant storage
@@ -1258,7 +1380,7 @@ namespace NMib::NCommandLine
 				o_Text.m_Source
 				, _Length
 				, _WordWrap
-				, [&](uch8 const *_pStart, umint _nBytes, umint _DisplayLen, bool _bLeadingEllipsis)
+				, [&](uch8 const *_pStart, umint _nBytes, umint _DisplayLen, bool _bLeadingEllipsis, bool _bTrims)
 				{
 					umint Position = umint((ch8 const *)_pStart - pStrippedBase);
 					umint EndPos = Position + _nBytes;
@@ -1269,10 +1391,15 @@ namespace NMib::NCommandLine
 						++iNextPoint;
 					}
 
+					umint TrimmedEnd = _bTrims ? fg_LineBreakTrimmedEnd(pStrippedBase, Position, EndPos, PropertyPoints, iNextPoint, ActiveProperties) : EndPos;
+					umint DisplayLen = _DisplayLen - (EndPos - TrimmedEnd);
+					umint CutPos = EndPos;
+					EndPos = TrimmedEnd;
+
 					umint iFirstRun = o_Text.m_Runs.f_GetLen();
 
 					if (_bLeadingEllipsis)
-						o_Text.m_Runs.f_InsertLast({fEllipsisView(), {}});
+						o_Text.m_Runs.f_InsertLast({fEllipsisView(), EllipsisProperties});
 
 					umint ChunkPos = Position;
 					while (ChunkPos < EndPos)
@@ -1291,40 +1418,21 @@ namespace NMib::NCommandLine
 						}
 					}
 
-					// Trailing whitespace is trimmed when the final run is unstyled, matching the
-					// string form where an escape suffix otherwise separates the whitespace from
-					// the line end
-					umint DisplayLen = _DisplayLen;
-					if (o_Text.m_Runs.f_GetLen() > iFirstRun)
-					{
-						auto &LastRun = o_Text.m_Runs.f_GetLast();
-						if (LastRun.m_Properties == CActiveProperties{})
-						{
-							ch8 const *pText = LastRun.m_Text.f_GetStr();
-							umint TrimmedLen = LastRun.m_Text.f_GetLen();
-							while (TrimmedLen && fg_LineBreakIsTrimmed(pText[TrimmedLen - 1]))
-								--TrimmedLen;
-
-							DisplayLen -= LastRun.m_Text.f_GetLen() - TrimmedLen;
-							LastRun.m_Text = CStrPtr(pText, TrimmedLen);
-						}
-					}
+					EllipsisProperties = ActiveProperties;
+					for (umint iPoint = iNextPoint; iPoint < PropertyPoints.f_GetLen() && PropertyPoints[iPoint].m_Offset <= CutPos; ++iPoint)
+						EllipsisProperties = PropertyPoints[iPoint].m_Properties;
 
 					o_Text.m_Lines.f_InsertLast({iFirstRun, o_Text.m_Runs.f_GetLen() - iFirstRun, DisplayLen});
 				}
 				, [&](umint _WidthDelta)
 				{
-					// The appended ellipsis continues the properties of the run it follows
 					auto &LastLine = o_Text.m_Lines.f_GetLast();
 
-					CActiveProperties Properties;
-					if (LastLine.m_nRuns)
-						Properties = o_Text.m_Runs.f_GetLast().m_Properties;
-
-					o_Text.m_Runs.f_InsertLast({fEllipsisView(), fg_Move(Properties)});
+					o_Text.m_Runs.f_InsertLast({fEllipsisView(), EllipsisProperties});
 					++LastLine.m_nRuns;
 					LastLine.m_Width += _WidthDelta;
 				}
+				, fTrimmedEnd
 			)
 		;
 	}

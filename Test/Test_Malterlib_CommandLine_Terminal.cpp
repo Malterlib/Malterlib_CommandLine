@@ -31,6 +31,33 @@ namespace NMib::NCommandLine
 
 	void CTerminal_Tests::f_DoTests()
 	{
+		DMibTestSuite("ControlCharactersInText")
+		{
+			CAnsiEncoding AnsiEncoding(EAnsiEncodingFlag_None);
+			CTerminalSurface Surface(AnsiEncoding, {10, 2});
+
+			// Prefill the cells so skipping a control byte cannot look like writing a space.
+			fg_TextRun(Surface, {0, 0}, "xxxxxxxxxx", {});
+			fg_TextRun(Surface, {0, 1}, "xxxxxxxxxx", {});
+
+			Surface.f_Text("a\xC0\x8A" "b", {});
+			fg_TextRun(Surface, {0, 1}, "c\xC2\x9B" "d", {});
+
+			DMibExpect(Surface.f_GetChixel({1, 0}).f_GetCharacter(), ==, ch32(' '));
+			DMibExpect(Surface.f_GetChixel({2, 0}).f_GetCharacter(), ==, ch32('b'));
+			DMibExpect(Surface.f_GetChixel({1, 1}).f_GetCharacter(), ==, ch32(' '));
+			DMibExpect(Surface.f_GetChixel({2, 1}).f_GetCharacter(), ==, ch32('d'));
+
+			// The lenient decoder reads this obsolete five-byte sequence as U+200000.
+			fg_TextRun(Surface, {5, 1}, "\xF8\x88\x80\x80\x80", {});
+
+			// ED A0 80 encodes the surrogate U+D800.
+			fg_TextRun(Surface, {6, 1}, "\xED\xA0\x80", {});
+
+			DMibExpect(Surface.f_GetChixel({5, 1}).f_GetCharacter(), ==, ch32(0xFFFD));
+			DMibExpect(Surface.f_GetChixel({6, 1}).f_GetCharacter(), ==, ch32(0xFFFD));
+		};
+
 		DMibTestSuite("TextCJK")
 		{
 			CAnsiEncoding AnsiEncoding(EAnsiEncodingFlag_Color | EAnsiEncodingFlag_BoxDrawing | EAnsiEncodingFlag_Color24Bit);

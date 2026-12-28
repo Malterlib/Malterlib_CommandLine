@@ -143,6 +143,9 @@ namespace NMib::NCommandLine
 			if (Char == '\x1B')
 			{
 				fCommitRun(pParse);
+				if (bAborted)
+					break;
+
 				++pParse;
 				if (*pParse == '[')
 				{
@@ -164,7 +167,26 @@ namespace NMib::NCommandLine
 						pRunStart = pParse;
 						break;
 					}
+
+					if (fg_CharIsNewLine(Final) || Final == '\x1B' || uch8(Final) >= 0x80)
+					{
+						// Leave the line break, ESC or UTF-8 byte for the next iteration.
+						pRunStart = pParse;
+						continue;
+					}
+
 					++pParse;
+
+					bool bPrivate = false;
+					for (umint iByte = 0; iByte < umint(Params.f_GetLen()); ++iByte)
+						bPrivate = bPrivate || Params.f_GetStr()[iByte] >= '<';
+
+					// A CSI ending in 'm' can have another meaning. For example, CSI > 4 ; 2 m sets an xterm keyboard mode.
+					if (!Intermediate.f_IsEmpty() || bPrivate)
+					{
+						pRunStart = pParse;
+						continue;
+					}
 
 					switch (Final)
 					{
@@ -176,41 +198,35 @@ namespace NMib::NCommandLine
 							CDecodedColor BgColor = CurrentColorBG;
 							CDecodedColor UnderlineColor = CurrentColorUnderline;
 
-							if (Params.f_IsEmpty() && Intermediate.f_IsEmpty())
+							if (Params.f_IsEmpty())
 							{
 								fReset();
 								fSetColor({}, {}, {});
+								LastForeground = -1;
 							}
 							else
 							{
-								// The parameters are walked as views of the escape bytes: ';'
-								// separates parameters (empty ones are skipped) and ':' separates
-								// sub arguments (empty ones are kept), matching the previous
-								// f_Split based parsing without temporary strings
+								// An empty SGR code means reset. A color sequence can consume a semicolon-separated field
+								// as a palette index or component instead. Colons separate arguments within a parameter.
 								ch8 const *pParamPos = Params.f_GetStr();
 								ch8 const *pParamsEnd = pParamPos + Params.f_GetLen();
+								bool bMoreParams = true;
 								CStrPtr Param;
 
 								auto fNextParam = [&]() -> bool
 									{
-										while (pParamPos < pParamsEnd)
-										{
-											ch8 const *pSeparator = pParamPos;
-											while (pSeparator < pParamsEnd && *pSeparator != ';')
-												++pSeparator;
+										if (!bMoreParams)
+											return false;
 
-											if (pSeparator != pParamPos)
-											{
-												Param = CStrPtr(pParamPos, pSeparator - pParamPos);
-												pParamPos = pSeparator + 1;
+										ch8 const *pSeparator = pParamPos;
+										while (pSeparator < pParamsEnd && *pSeparator != ';')
+											++pSeparator;
 
-												return true;
-											}
+										Param = CStrPtr(pParamPos, pSeparator - pParamPos);
+										bMoreParams = pSeparator < pParamsEnd;
+										pParamPos = pSeparator + 1;
 
-											pParamPos = pSeparator + 1;
-										}
-
-										return false;
+										return true;
 									}
 								;
 
@@ -242,80 +258,149 @@ namespace NMib::NCommandLine
 									}
 								;
 
+								bool bComplete = true; // A missing component invalidates the entire color.
+								auto fSetColorOf = [&](uint32 _ParamNumber, auto &&_fSet)
+									{
+										if (!bComplete)
+											return;
+
+										if (_ParamNumber == 38)
+										{
+											_fSet(FgColor);
+											LastForeground = -1;
+										}
+										else if (_ParamNumber == 48)
+											_fSet(BgColor);
+										else
+											_fSet(UnderlineColor);
+									}
+								;
+
+								auto fIsNumber = [](CStrPtr const &_Field)
+									{
+										return !_Field.f_IsEmpty() && _Field.f_FindChar(':') < 0;
+									}
+								;
+
+								auto fSelects = [&](CStrPtr const &_Field, uint32 _ColorType)
+									{
+										return fIsNumber(_Field) && _Field.f_ToInt(uint32(0)) == _ColorType;
+									}
+								;
+
+								auto fSetPaletteColor = [&](uint32 _ParamNumber, CStrPtr const &_Index)
+									{
+										uint32 Index = _Index.f_ToInt(uint32(0));
+										if (fIsNumber(_Index) && Index <= 255)
+										{
+											fSetColorOf
+												(
+													_ParamNumber
+													, [&](CDecodedColor &o_Color)
+													{
+														o_Color.f_SetAnsi256(uint8(Index));
+													}
+												)
+											;
+										}
+									}
+								;
+
+								auto fComponent = [&](CStrPtr const &_Field) -> uint8
+									{
+										bComplete = bComplete && fIsNumber(_Field);
+
+										return uint8(fg_Min(_Field.f_ToInt(uint32(0)), uint32(255)));
+									}
+								;
+
+								// CMYK adds black to each ink component, so the total can exceed full coverage.
+								auto fLight = [](fp64 _Ink) -> uint8
+									{
+										return uint8(((fp64(1.0) - fg_Min(_Ink, fp64(1.0))) * 255.0).f_ToInt());
+									}
+								;
+
 								bool bHaveParam = fNextParam();
 								while (bHaveParam)
 								{
 									uint32 ParamNumber = Param.f_ToInt(uint32(0), ":");
 
+									// Only bold maps the basic foreground colors (30–37) to their bright variants (90–97).
+									auto fSelectForegroundOfWeight = [&]
+										{
+											if (LastForeground >= 30 && LastForeground <= 37)
+												ParamNumber = LastForeground + (Weight == CAnsiEncoding::EWeight::mc_Bold ? 60 : 0);
+										}
+									;
+
+									bComplete = true;
 									fSplitArguments();
 									if (nArguments == 1 && (ParamNumber == 38 || ParamNumber == 48 || ParamNumber == 58))
 									{
 										// Special case for broken encoding for true color
 										bHaveParam = fNextParam();
-										if (bHaveParam && Param == "5")
+										if (bHaveParam && fSelects(Param, 5))
 										{
 											bHaveParam = fNextParam();
 											if (bHaveParam)
 											{
-												if (ParamNumber == 38)
-												{
-													FgColor.f_SetAnsi256(Param.f_ToInt(uint8(0)));
-													LastForeground = -1;
-												}
-												else if (ParamNumber == 48)
-													BgColor.f_SetAnsi256(Param.f_ToInt(uint8(0)));
-												else
-													UnderlineColor.f_SetAnsi256(Param.f_ToInt(uint8(0)));
+												fSetPaletteColor(ParamNumber, Param);
 												bHaveParam = fNextParam();
 											}
 										}
-										else if (bHaveParam && Param == "2")
+										else if (bHaveParam && fSelects(Param, 2))
 										{
 											bHaveParam = fNextParam();
 											if (bHaveParam)
 											{
-												uint8 Red = Param.f_ToInt(uint8(0));
+												uint8 Red = fComponent(Param);
 												bHaveParam = fNextParam();
 												if (bHaveParam)
 												{
-													uint8 Green = Param.f_ToInt(uint8(0));
+													uint8 Green = fComponent(Param);
 													bHaveParam = fNextParam();
 													if (bHaveParam)
 													{
-														uint8 Blue = Param.f_ToInt(uint8(0));
+														uint8 Blue = fComponent(Param);
 														bHaveParam = fNextParam();
-														if (ParamNumber == 38)
-														{
-															FgColor.f_Set(Red, Green, Blue);
-															LastForeground = -1;
-														}
-														else if (ParamNumber == 48)
-															BgColor.f_Set(Red, Green, Blue);
-														else
-															UnderlineColor.f_Set(Red, Green, Blue);
+														fSetColorOf
+															(
+																ParamNumber
+																, [&](CDecodedColor &o_Color)
+																{
+																	o_Color.f_Set(Red, Green, Blue);
+																}
+															)
+														;
 													}
 												}
 											}
 										}
+										else if (bHaveParam)
+											bHaveParam = fNextParam(); // Consume the unknown color type so it cannot change the style.
+
 										continue;
 									}
 
 									if (ParamNumber == 1)
 									{
-										if (nArguments > 1 && Arguments[1] == "2")
+										if (nArguments > 1 && fSelects(Arguments[1], 2))
 											fSetWeight(CAnsiEncoding::EWeight::mc_Shadowed);
 										else
 											fSetWeight(CAnsiEncoding::EWeight::mc_Bold);
-										if (LastForeground >= 30 && LastForeground <= 37)
-											ParamNumber = LastForeground + 60;
+
+										fSelectForegroundOfWeight();
 									}
 									else if (ParamNumber == 2)
+									{
 										fSetWeight(CAnsiEncoding::EWeight::mc_Dim);
+										fSelectForegroundOfWeight();
+									}
 									else if (ParamNumber == 22)
 									{
 										fSetWeight(CAnsiEncoding::EWeight::mc_Normal);
-										if (LastForeground >= 90 && LastForeground <= 97)
-											ParamNumber = LastForeground - 60;
+										fSelectForegroundOfWeight();
 									}
 									else if (ParamNumber == 3)
 										fSetItalic(true);
@@ -355,24 +440,16 @@ namespace NMib::NCommandLine
 									{
 										umint iArgument = 1;
 
-										if (iArgument < nArguments && Arguments[iArgument] == "5")
+										if (iArgument < nArguments && fSelects(Arguments[iArgument], 5))
 										{
 											++iArgument;
 											if (iArgument < nArguments)
 											{
-												if (ParamNumber == 38)
-												{
-													FgColor.f_SetAnsi256(Arguments[iArgument].f_ToInt(uint8(0)));
-													LastForeground = -1;
-												}
-												else if (ParamNumber == 48)
-													BgColor.f_SetAnsi256(Arguments[iArgument].f_ToInt(uint8(0)));
-												else
-													UnderlineColor.f_SetAnsi256(Arguments[iArgument].f_ToInt(uint8(0)));
+												fSetPaletteColor(ParamNumber, Arguments[iArgument]);
 												++iArgument;
 											}
 										}
-										else if (iArgument < nArguments && Arguments[iArgument] == "2")
+										else if (iArgument < nArguments && fSelects(Arguments[iArgument], 2))
 										{
 											++iArgument;
 											if (nArguments - iArgument >= 3)
@@ -380,69 +457,69 @@ namespace NMib::NCommandLine
 												// A length of exactly 3 means the colour space id slot was omitted
 												if (nArguments - iArgument >= 4)
 													++iArgument;
-												auto Red = Arguments[iArgument].f_ToInt(uint8(0));
-												auto Green = Arguments[++iArgument].f_ToInt(uint8(0));
-												auto Blue = Arguments[++iArgument].f_ToInt(uint8(0));
-												if (ParamNumber == 38)
-												{
-													FgColor.f_Set(Red, Green, Blue);
-													LastForeground = -1;
-												}
-												else if (ParamNumber == 48)
-													BgColor.f_Set(Red, Green, Blue);
-												else
-													UnderlineColor.f_Set(Red, Green, Blue);
+												uint8 Red = fComponent(Arguments[iArgument]);
+												uint8 Green = fComponent(Arguments[++iArgument]);
+												uint8 Blue = fComponent(Arguments[++iArgument]);
+												fSetColorOf
+													(
+														ParamNumber
+														, [&](CDecodedColor &o_Color)
+														{
+															o_Color.f_Set(Red, Green, Blue);
+														}
+													)
+												;
 											}
 										}
-										else if (iArgument < nArguments && Arguments[iArgument] == "3")
+										else if (iArgument < nArguments && fSelects(Arguments[iArgument], 3))
 										{
 											++iArgument;
 											if (nArguments - iArgument >= 5)
 											{
-												fp64 Scale = Arguments[++iArgument].f_ToInt(uint8(0));
-												auto CompC = fp64(Arguments[++iArgument].f_ToInt(uint8(0))) / Scale;
-												auto CompM = fp64(Arguments[++iArgument].f_ToInt(uint8(0))) / Scale;
-												auto CompY = fp64(Arguments[++iArgument].f_ToInt(uint8(0))) / Scale;
-												uint8 Red = ((fp64(1.0) - CompC) * 255.0).f_ToInt();
-												uint8 Green = ((fp64(1.0) - CompM) * 255.0).f_ToInt();
-												uint8 Blue = ((fp64(1.0) - CompY) * 255.0).f_ToInt();
-												if (ParamNumber == 38)
-												{
-													FgColor.f_Set(Red, Green, Blue);
-													LastForeground = -1;
-												}
-												else if (ParamNumber == 48)
-													BgColor.f_Set(Red, Green, Blue);
-												else
-													UnderlineColor.f_Set(Red, Green, Blue);
+												fp64 Scale = fg_Max(fp64(fComponent(Arguments[++iArgument])), fp64(1.0));
+												auto CompC = fp64(fComponent(Arguments[++iArgument])) / Scale;
+												auto CompM = fp64(fComponent(Arguments[++iArgument])) / Scale;
+												auto CompY = fp64(fComponent(Arguments[++iArgument])) / Scale;
+												uint8 Red = fLight(CompC);
+												uint8 Green = fLight(CompM);
+												uint8 Blue = fLight(CompY);
+												fSetColorOf
+													(
+														ParamNumber
+														, [&](CDecodedColor &o_Color)
+														{
+															o_Color.f_Set(Red, Green, Blue);
+														}
+													)
+												;
 											}
 										}
-										else if (iArgument < nArguments && Arguments[iArgument] == "4")
+										else if (iArgument < nArguments && fSelects(Arguments[iArgument], 4))
 										{
 											++iArgument;
 											if (nArguments - iArgument >= 6)
 											{
-												fp64 Scale = Arguments[++iArgument].f_ToInt(uint8(0));
-												auto CompC = fp64(Arguments[++iArgument].f_ToInt(uint8(0))) / Scale;
-												auto CompM = fp64(Arguments[++iArgument].f_ToInt(uint8(0))) / Scale;
-												auto CompY = fp64(Arguments[++iArgument].f_ToInt(uint8(0))) / Scale;
-												auto CompK = fp64(Arguments[++iArgument].f_ToInt(uint8(0))) / Scale;
-												uint8 Red = ((fp64(1.0) - fg_Min(CompC + CompK, fp64(1.0))) * 255.0).f_ToInt();
-												uint8 Green = ((fp64(1.0) - fg_Min(CompM + CompK, fp64(1.0))) * 255.0).f_ToInt();
-												uint8 Blue = ((fp64(1.0) - fg_Min(CompY + CompK, fp64(1.0))) * 255.0).f_ToInt();
-												if (ParamNumber == 38)
-												{
-													FgColor.f_Set(Red, Green, Blue);
-													LastForeground = -1;
-												}
-												else if (ParamNumber == 48)
-													BgColor.f_Set(Red, Green, Blue);
-												else
-													UnderlineColor.f_Set(Red, Green, Blue);
+												fp64 Scale = fg_Max(fp64(fComponent(Arguments[++iArgument])), fp64(1.0));
+												auto CompC = fp64(fComponent(Arguments[++iArgument])) / Scale;
+												auto CompM = fp64(fComponent(Arguments[++iArgument])) / Scale;
+												auto CompY = fp64(fComponent(Arguments[++iArgument])) / Scale;
+												auto CompK = fp64(fComponent(Arguments[++iArgument])) / Scale;
+												uint8 Red = fLight(CompC + CompK);
+												uint8 Green = fLight(CompM + CompK);
+												uint8 Blue = fLight(CompY + CompK);
+												fSetColorOf
+													(
+														ParamNumber
+														, [&](CDecodedColor &o_Color)
+														{
+															o_Color.f_Set(Red, Green, Blue);
+														}
+													)
+												;
 											}
 										}
 									}
-									else
+									else if (ParamNumber == 0 || ParamNumber == 39 || (ParamNumber >= 90 && ParamNumber <= 97))
 										LastForeground = -1;
 
 									switch (ParamNumber)
@@ -452,6 +529,7 @@ namespace NMib::NCommandLine
 										BgColor = {};
 										UnderlineColor = {};
 										fReset();
+
 										break;
 									case 39: FgColor = {}; break;
 									case 49: BgColor = {}; break;
@@ -497,6 +575,7 @@ namespace NMib::NCommandLine
 
 								fSetColor(FgColor, BgColor, UnderlineColor);
 							}
+
 							break;
 						}
 					}

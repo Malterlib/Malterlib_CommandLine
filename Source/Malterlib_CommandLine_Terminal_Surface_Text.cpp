@@ -10,6 +10,23 @@ namespace NMib::NCommandLine
 {
 	using namespace NStr;
 
+	namespace
+	{
+		// The renderer writes cell characters directly to the terminal. Replace controls with spaces
+		// to preserve column positions even when malformed UTF-8 decodes to a control character.
+		ch32 fg_CellCharacter(ch32 _Character)
+		{
+			bool bControl = _Character < 0x20 || (_Character >= 0x7F && _Character <= 0x9F);
+
+			if (bControl)
+				return ' ';
+
+			bool bInvalid = _Character > 0x10FFFF || (_Character >= 0xD800 && _Character <= 0xDFFF);
+
+			return bInvalid ? ch32(0xFFFD) : _Character;
+		}
+	}
+
 	// Writes plain text without escapes or line breaks, clipped to _ClipArea (the whole surface if invalid).
 	// Combining characters attach to the previous cell. Returns the column after the last cell.
 	int32 CTerminalSurface::f_TextRun(CTerminalPoint _Position, CStrPtr const &_Text, CSetChixelProperties const &_Properties, CTerminalArea const &_ClipArea)
@@ -29,7 +46,7 @@ namespace NMib::NCommandLine
 
 		for (auto iParse = _Text.f_GetUnicodeIterator(); iParse; ++iParse)
 		{
-			ch32 Char = *iParse;
+			ch32 Char = fg_CellCharacter(*iParse);
 
 #if DCommandLineSupportOverflow
 			if (fg_CharIsCombining(Char))
@@ -146,7 +163,7 @@ namespace NMib::NCommandLine
 					{
 						for (auto iParse = _String.f_GetUnicodeIterator(); iParse; ++iParse)
 						{
-							ch32 Char = *iParse;
+							ch32 Char = fg_CellCharacter(*iParse);
 
 #if DCommandLineSupportOverflow
 							// Zero width wherever it falls: a mark off the surface must not advance the

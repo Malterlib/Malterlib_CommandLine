@@ -33,6 +33,29 @@ namespace NMib::NCommandLine
 			return Output;
 		}
 
+		CStr fg_RenderDescription(EAnsiEncodingFlag _Flags, CStr const &_Description)
+		{
+			CStr Output;
+			CTableRenderHelper Renderer
+				(
+					[&Output](CStr const &_Text)
+					{
+						Output += _Text;
+					}
+					, CTableRenderHelper::EOption_NoExtraLines
+					, _Flags
+					, 80
+				)
+			;
+			Renderer.f_AddHeadings("Name");
+			Renderer.f_AddDescription(_Description);
+			Renderer.f_AddRow("Value");
+
+			Renderer.f_Output();
+
+			return Output;
+		}
+
 		umint fg_MaxLineWidth(CStr const &_Output)
 		{
 			umint Width = 0;
@@ -50,6 +73,17 @@ namespace NMib::NCommandLine
 
 	void CTableRenderer_Tests::f_DoTests()
 	{
+		DMibTestSuite("DescriptionTrailingTab")
+		{
+			// A trailing tab left in the output could shift the padding and right border even with color disabled.
+			for (EAnsiEncodingFlag Flags : {EAnsiEncodingFlag_None, EAnsiEncodingFlag_Color})
+			{
+				DMibTestPath(Flags == EAnsiEncodingFlag_None ? "Without Color" : "Color");
+
+				DMibExpect(fg_RenderDescription(Flags, "\x1B[4mA\t"), ==, fg_RenderDescription(Flags, "\x1B[4mA"));
+			}
+		};
+
 		DMibTestSuite("Width")
 		{
 			DMibTestCategory("UnknownWidth")
