@@ -218,6 +218,47 @@ namespace NMib::NCommandLine
 			DMibAssertTrue(pOverflow != nullptr);
 			DMibExpect(*pOverflow, ==, CStr("\u0301"));
 		};
+
+		DMibTestSuite("BlitMergeUnderlineColor")
+		{
+			CAnsiEncoding AnsiEncoding(EAnsiEncodingFlag_Color | EAnsiEncodingFlag_BoxDrawing | EAnsiEncodingFlag_Color24Bit);
+
+			CTerminalColor Blue = CTerminalColor::fs_FromRGBA(0, 0, 255, 255);
+			CTerminalColor Red = CTerminalColor::fs_FromRGBA(255, 0, 0, 255);
+			CTerminalColor Transparent = CTerminalColor::fs_FromRGBA(0, 0, 0, 0);
+
+			CSetChixelProperties Underlined;
+			Underlined.f_Underline(CAnsiEncoding::EUnderline::mc_Solid);
+			Underlined.m_UnderlineColor = Blue;
+
+			CTerminalSurface Destination(AnsiEncoding, {4, 1});
+			fg_TextRun(Destination, {0, 0}, "abcd", Underlined);
+
+			CTerminalSurfaceClearProperties TransparentClear;
+			TransparentClear.m_ClearProperties.m_ForegroundColor = Transparent;
+			TransparentClear.m_ClearProperties.m_BackgroundColor = Transparent;
+			TransparentClear.m_ClearProperties.m_UnderlineColor = Transparent;
+
+			CTerminalSurface Source(AnsiEncoding, {4, 1}, TransparentClear);
+
+			Underlined.m_UnderlineColor.f_Clear();
+			fg_TextRun(Source, {1, 0}, "x", Underlined);
+
+			Underlined.m_UnderlineColor = Red;
+			fg_TextRun(Source, {2, 0}, "y", Underlined);
+
+			// An underline color alone must leave the blue underline underneath intact.
+			CSetChixelProperties Plain;
+			Plain.m_UnderlineColor = Red;
+			fg_TextRun(Source, {3, 0}, " ", Plain);
+
+			Destination.f_BlitMerge(Source);
+
+			DMibExpectTrue(Destination.f_GetChixel({0, 0}).m_UnderlineColor == Blue);
+			DMibExpectTrue(Destination.f_GetChixel({1, 0}).m_UnderlineColor == Transparent);
+			DMibExpectTrue(Destination.f_GetChixel({2, 0}).m_UnderlineColor == Red);
+			DMibExpectTrue(Destination.f_GetChixel({3, 0}).m_UnderlineColor == Blue);
+		};
 	}
 
 	DMibTestRegister(CTerminal_Tests, Malterlib::CommandLine);

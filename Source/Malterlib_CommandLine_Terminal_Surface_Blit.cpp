@@ -82,7 +82,8 @@ namespace NMib::NCommandLine
 		}
 	}
 
-	// Transparent source cells are skipped; transparent channels retain the destination color.
+	// Skip invisible source cells. A transparent foreground or background inherits the destination color.
+	// A transparent underline color requests the terminal default, so copy it along with the source text.
 	void CTerminalSurface::f_BlitMerge(CTerminalSurface const &_Source, CTerminalArea const &_SourceArea, CTerminalPoint const &_Destination)
 	{
 		// Overlapping self-blits need a snapshot to avoid reading overwritten cells.
@@ -135,16 +136,10 @@ namespace NMib::NCommandLine
 				;
 
 				if (!bSourceIsVisible)
-				{
-					if (SourceChixel.m_UnderlineColor.f_Alpha() != 0)
-						Chixel.m_UnderlineColor = SourceChixel.m_UnderlineColor;
-
 					continue;
-				}
 
 				auto ForegroundColor = Chixel.m_ForegroundColor;
 				auto BackgroundColor = Chixel.m_BackgroundColor;
-				auto UnderlineColor = Chixel.m_UnderlineColor;
 
 				Chixel = SourceChixel;
 
@@ -162,9 +157,6 @@ namespace NMib::NCommandLine
 
 				if (SourceChixel.m_BackgroundColor.f_Alpha() == 0)
 					Chixel.m_BackgroundColor = BackgroundColor;
-
-				if (SourceChixel.m_UnderlineColor.f_Alpha() == 0)
-					Chixel.m_UnderlineColor = UnderlineColor;
 			}
 		}
 	}
